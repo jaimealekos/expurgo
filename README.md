@@ -4,6 +4,10 @@ Expurgo es una aplicación de escritorio para Windows que limpia de forma select
 
 La caché de medios acumula fichas, archivos intermedios y bases de datos de proyectos que Premiere ya no necesita. Expurgo analiza esa carpeta, relaciona cada elemento con el proyecto o la carpeta de medios al que pertenece y permite conservar lo que interesa. Todo lo demás se purga tras una simulación previa.
 
+## Descarga
+
+La versión compilada para Windows 64 bits está en [Releases](https://github.com/jaimealekos/expurgo/releases/latest). Descarga el zip, descomprímelo y ejecuta `Expurgo.exe`.
+
 ![Interfaz de Expurgo](docs/captura.png)
 
 ## Qué hace
