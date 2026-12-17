@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Expurgo</title>
+<link rel="stylesheet" href="tema.css">
+<link rel="stylesheet" href="estilo.css">
+</head>
+<body>
+<div class="body">
+  <!-- Cabecera: marca + carpeta de caché -->
+  <div class="head">
+    <div class="brand">
+      <h1 class="logo"><span class="shade" aria-hidden="true">▓▒░</span><span class="word">EXPURGO</span><span class="ver">v0.1</span></h1>
+      <div class="subtitle">limpieza selectiva de la<br><b>caché de medios de Premiere Pro</b></div>
+    </div>
+
+    <section class="panel" aria-labelledby="t1">
+      <header class="ptitle"><span class="tk">┤</span><span class="num">1</span><h2 id="t1">carpeta de caché</h2><span class="tk">├</span></header>
+      <div class="pmeta">Media Cache · Media Cache Files · Peak Files</div>
+      <div class="src">
+        <div class="line">
+          <span class="prompt" aria-hidden="true">❯</span>
+          <span class="path" id="cachePath">—</span>
+          <span class="chip" id="cacheSource">—</span>
+          <select class="loc" id="locSelect" aria-label="Ubicaciones detectadas"></select>
+          <button class="btn" id="changeBtn">Cambiar… <kbd>c</kbd></button>
+        </div>
+        <div class="line">
+          <button class="btn run" id="analyzeBtn">▶ Analizar <kbd>a</kbd></button>
+          <div class="progwrap">
+            <div class="pbar" id="progressBar" role="progressbar" aria-label="Progreso de la tarea" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="progressFill"></i></div>
+            <span class="pct" id="progressText">—</span>
+          </div>
+          <span class="stat" id="analyzeStat">sin analizar</span>
+        </div>
+      </div>
+      <div class="panel-error" id="error1" hidden></div>
+    </section>
+  </div>
+
+  <div class="main">
+    <!-- Columna izquierda -->
+    <div class="col left">
+      <section class="panel active" aria-labelledby="t2">
+        <header class="ptitle"><span class="tk">┤</span><span class="num">2</span><h2 id="t2">proyectos</h2><span class="tk">├</span></header>
+        <div class="pmeta" id="projectsMeta">sin análisis</div>
+        <div class="tools">
+          <button class="btn mini" id="addProjectBtn">Añadir proyecto…</button>
+          <button class="btn mini" id="addFolderBtn">Añadir carpeta…</button>
+        </div>
+        <div class="list" id="list">
+          <div class="colhead" aria-hidden="true">
+            <span>cons.</span><span></span><span>proyecto</span><span>caché</span><span class="r">tamaño</span><span class="r">medios</span><span class="r">estado</span>
+          </div>
+          <div id="rows" role="listbox" aria-label="Proyectos y medios"></div>
+        </div>
+        <div class="panel-error" id="error2" hidden></div>
+      </section>
+
+      <section class="panel" aria-labelledby="t6">
+        <header class="ptitle"><span class="tk">┤</span><span class="num">6</span><h2 id="t6">registro</h2><span class="tk">├</span></header>
+        <div class="pmeta">expurgo.log</div>
+        <div class="log" id="log" role="log" aria-label="Registro de la sesión"></div>
+      </section>
+    </div>
+
+    <!-- Columna derecha -->
+    <div class="col right">
+      <section class="panel" aria-labelledby="t3">
+        <header class="ptitle"><span class="tk">┤</span><span class="num">3</span><h2 id="t3">mapa de la caché</h2><span class="tk">├</span></header>
+        <div class="pmeta legend"><span><i class="sw keep"></i>se conserva</span><span><i class="sw hatch"></i>se purga</span></div>
+        <div class="tmap" id="tmap" role="img" aria-label="Mapa de bloques de la caché por proyecto"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="t4">
+        <header class="ptitle"><span class="tk">┤</span><span class="num">4</span><h2 id="t4">Peak Files por día</h2><span class="tk">├</span></header>
+        <div class="pmeta" id="peakMeta">escala log</div>
+        <div class="hist">
+          <div class="yaxis" id="yaxis" aria-hidden="true"></div>
+          <div class="cols" id="hist" role="img" aria-label="Tamaño de Peak Files por día, escala logarítmica"></div>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="t5">
+        <header class="ptitle"><span class="tk">┤</span><span class="num">5</span><h2 id="t5">resumen</h2><span class="tk">├</span></header>
+        <div class="pmeta" id="sumMeta">modo: sin analizar</div>
+        <div class="sum">
+          <div class="big">
+            <div class="kpi keep">
+              <div class="lbl">se conserva</div>
+              <div class="val" id="keepVal">0<small>B</small></div>
+              <div class="sub" id="keepPct">0,0 % de la caché</div>
+            </div>
+            <div class="kpi purge">
+              <div class="lbl">se purga</div>
+              <div class="val" id="purgeVal">0<small>B</small></div>
+              <div class="sub" id="purgeSub">+ <b>0</b> fichas huérfanas</div>
+            </div>
+          </div>
+          <div class="stack" id="stack" role="img" aria-label="Barra proporcional de la caché por proyecto"></div>
+          <div>
+            <div class="zoom-l"><span>detalle de lo que se purga</span><b id="zoomTot">0 B</b></div>
+            <div class="zoom" id="zoom" aria-hidden="true"></div>
+          </div>
+          <div class="options" id="options">
+            <label class="opt"><input type="checkbox" id="optRecycle"> Mandar a la papelera</label>
+            <label class="opt"><span>Caché sin ficha: purgar con más de</span> <input type="number" id="optAge" min="0" step="1" inputmode="numeric" aria-label="Días mínimos de caché sin ficha"> <span>días</span></label>
+          </div>
+          <div class="actions">
+            <button class="btn sim" id="simBtn">◇ Simular purga <kbd>s</kbd></button>
+            <button class="btn purge" id="purgeBtn" disabled>✖ Purgar <kbd>p</kbd></button>
+          </div>
+          <div class="hint" id="sumHint">Purgar pide confirmación · la simulación no borra nada</div>
+        </div>
+        <div class="panel-error" id="error5" hidden></div>
+      </section>
+    </div>
+  </div>
+
+  <footer class="status">
+    <span><kbd>␣</kbd>conservar</span>
+    <span><kbd>↑↓</kbd>moverse</span>
+    <span><kbd>a</kbd>analizar</span>
+    <span><kbd>s</kbd>simular</span>
+    <span><kbd>p</kbd>purgar</span>
+    <span><kbd>c</kbd>cambiar</span>
+    <div class="right">
+      <span id="appsStatus" class="ok">Premiere Pro cerrado ✓</span>
+      <span id="lastPurge">última purga: nunca</span>
+    </div>
+  </footer>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

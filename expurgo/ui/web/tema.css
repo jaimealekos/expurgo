@@ -1,0 +1,64 @@
+:root {
+  /* Superficies: grafito neutro */
+  --desk: #0b0b0c;
+  --win: #141517;
+  --titlebar: #101113;
+  --raise: #1a1b1e;
+  --select: #1f2125;
+  --win-border: #222327;
+  --line: #232528;
+  --line-soft: #1c1d20;
+  --line-active: #56697a;
+  --track: #2a2c30;
+  /* Texto */
+  --text: #e3e4e6;
+  --dim: #989ba1;
+  --faint: #44474c;
+  --title: #989ba1;
+  --title-active: #e3e4e6;
+  /* Acento: acero = se conserva, foco */
+  --keep: #8db4cf;
+  --keep-deep: #5f8299;
+  --keep-line: rgba(141,180,207,.32);
+  --focus: #8db4cf;
+  --sw-keep: #8db4cf;
+  /* Rojo terroso apagado: solo lo que se purga */
+  --purge: #cf8577;
+  --purge-bg: #8c4236;
+  --purge-bg-hover: #9b4b3e;
+  --purge-ink: #f6eeec;
+  --purge-kbd: rgba(0,0,0,.22);
+  --warn: #e3e4e6;
+  --hist-max: #e3e4e6;
+  --hatch-gap: rgba(20,21,23,.85);
+  /* Controles */
+  --btn-bg: transparent;
+  --btn-bg-hover: #1c1d20;
+  --btn-line: #2e3034;
+  --btn-line-hover: #45484e;
+  --kbd-bg: #1d1f22;
+  --spark: #55595f;
+  --mask-solid: #000000;
+  --shadow: rgba(0, 0, 0, 0.55);
+  /* Tonos de proyectos y bloques del mapa */
+  --serie-0: hsl(205 30% 76%);
+  --serie-1: hsl(205 30% 69%);
+  --serie-2: hsl(205 30% 62%);
+  --serie-3: hsl(220 6% 58%);
+  --serie-4: hsl(220 6% 50%);
+  --serie-5: hsl(30 7% 52%);
+  --cell-ink-dark: #121314;
+  --cell-ink-light: #e3e4e6;
+  /* Histograma, de arriba abajo */
+  --hist-0: #d4d6d9;
+  --hist-1: #bfc1c5;
+  --hist-2: #aaadb2;
+  --hist-3: #95989e;
+  --hist-4: #81848a;
+  --hist-5: #6d7076;
+  /* Medidas */
+  --gap: 14px;
+  --pad: 16px;
+  --radius: 6px;
+  --mono: "Cascadia Code", "Cascadia Mono", Consolas, monospace;
+}

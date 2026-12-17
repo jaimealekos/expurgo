@@ -1,0 +1,10 @@
+tmp/
+build/
+__pycache__/
+*.pyc
+.venv/
+app/
+dist/
+*.spec
+.pytest_cache/
+datos/
