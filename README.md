@@ -5,6 +5,13 @@
   </picture>
 </h1>
 
+<p align="center">
+  <a href="https://github.com/jaimealekos/expurgo/releases"><img alt="Versión" src="https://img.shields.io/github/v/release/jaimealekos/expurgo"></a>
+  <a href="LICENSE"><img alt="Licencia: MIT" src="https://img.shields.io/badge/license-MIT-green"></a>
+  <img alt="Plataforma: Windows" src="https://img.shields.io/badge/platform-Windows-lightgrey">
+  <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-3776ab">
+</p>
+
 <p align="center"><strong><!-- SINOPSIS_PROGRAMA -->Limpieza selectiva de la caché de medios de Adobe Premiere Pro<!-- /SINOPSIS_PROGRAMA --></strong></p>
 
 <p align="center"><!-- DESARROLLO_PROGRAMA -->Analiza la caché y muestra qué parte corresponde a cada proyecto o carpeta&nbsp;de&nbsp;medios<br><br>Conserva lo que se marque y purga el resto, siempre con una&nbsp;simulación&nbsp;previa<br><br>Guarda copias de la caché en un&nbsp;momento&nbsp;dado,<br>a las que se puede volver por entero o&nbsp;en&nbsp;parte<!-- /DESARROLLO_PROGRAMA --></p>
