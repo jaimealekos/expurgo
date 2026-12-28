@@ -2071,7 +2071,7 @@ def test_dias_de_peak_files_no_se_recortan(demo_env, viewport):
 
 
 def test_textos_de_acerca_de_iguales_en_codigo_y_readme():
-    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    readme = (ROOT.parent / "README.md").read_text(encoding="utf-8")
     about = Api.about(None)
     for mark, text in (("SINOPSIS_PROGRAMA", about["synopsis"]), ("DESARROLLO_PROGRAMA", about["description"])):
         found = re.search(rf"<!-- {mark} -->(.*?)<!-- /{mark} -->", readme, re.S)[1]

@@ -5,7 +5,7 @@ Responsabilidad: ventana de escritorio (pywebview) con la interfaz HTML/CSS/JS d
 ## Ficheros
 - Código: `expurgo/ui/__init__.py` (vacío), `expurgo/ui/app.py` (ventana y `Api`), `expurgo/ui/web/index.html`, `expurgo/ui/web/estilo.css`, `expurgo/ui/web/tema.css`, `expurgo/ui/web/app.js`, `consulta.js` (pestañas de consulta), `acerca.js` (marca de la cabecera y «Acerca de») y `marca.js` (motor de la marca, fichero generado).
 - Pruebas: `tests/test_ui_api.py` (la clase `Api` con una ventana falsa, sin pywebview real) y `tests/ui_demo.js` (datos simulados para generar `tmp/ui_demo.html` con `tests/make_ui_demo.py`, que carga los ficheros de `expurgo/ui/web/` con una `pywebview.api` simulada; sirve para capturas en un navegador headless).
-- Referencia visual: la interfaz de `expurgo/ui/web/` y la captura `docs/captura.png`.
+- Referencia visual: la interfaz de `expurgo/ui/web/` y la captura `docs/screenshots/01-ventana.png`.
 
 ## Diseño
 - Estructura, de arriba abajo: cabecera (marca animada, suciedad y Fotos); origen (carpeta de caché, resumen del análisis y «Analizar»); balance (se conserva / se purga y barra proporcional); a la izquierda, proyectos; a la derecha, pestañas de consulta (mapa, Peak Files por día en escala logarítmica, registro con su cuenta de avisos) y purga (detalle, opciones, simular y purgar); barra inferior de estado y atajos. Los números de panel que siguen son los nombres internos: 1 origen, 2 proyectos, 3 mapa, 4 Peak Files, 5 balance y purga, 6 registro.

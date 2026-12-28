@@ -6,7 +6,7 @@
 </h1>
 
 <p align="center">
-  <a href="https://github.com/jaimealekos/expurgo/releases"><img alt="Versión" src="https://img.shields.io/github/v/release/jaimealekos/expurgo"></a>
+  <a href="docs/CHANGELOG.md"><img alt="Versión" src="https://img.shields.io/github/v/release/jaimealekos/expurgo"></a>
   <a href="LICENSE"><img alt="Licencia: MIT" src="https://img.shields.io/badge/license-MIT-green"></a>
   <img alt="Plataforma: Windows" src="https://img.shields.io/badge/platform-Windows-lightgrey">
   <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-3776ab">
@@ -26,7 +26,7 @@ También guarda «fotos» de la caché: copias de su contenido en un momento dad
 
 La versión compilada para Windows 64 bits está en [Releases](https://github.com/jaimealekos/expurgo/releases/latest). Descarga el zip, descomprímelo y ejecuta `Expurgo.exe`.
 
-![Interfaz de Expurgo](docs/captura.png)
+![Interfaz de Expurgo](docs/screenshots/01-ventana.png)
 
 ## Qué hace
 
@@ -50,7 +50,7 @@ No toca los archivos de vista previa de render (`Adobe Premiere Pro Preview File
 
 Una foto es una carpeta llamada `AAAA.MM.DD - nombre` con los ficheros de la caché tal cual, un inventario y un `descripcion.md` que explica qué contiene. Se puede leer y copiar sin el programa.
 
-![Recuperar una foto](docs/captura-fotos.png)
+![Recuperar una foto](docs/screenshots/02-recuperar-foto.png)
 
 - **Completa o limpia.** La completa guarda toda la caché. La limpia guarda solo la de los proyectos y carpetas marcados «conservar».
 - **Foto de referencia.** Con ella se mide la «suciedad»: cuánto ocupa lo que hay en la caché y no está en la foto. Se puede fijar un límite en GB a partir del cual la aplicación avisa.
@@ -134,17 +134,17 @@ La carpeta de datos es portátil: no se usa `%APPDATA%`. La variable de entorno 
 
 ## Compilar y desplegar
 
-Desde la raíz del proyecto, en Windows:
+Desde la carpeta `app/`, en Windows:
 
 ```
 powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
 ```
 
-El script crea el entorno `.venv` si no existe, instala las dependencias, ejecuta las pruebas y compila con PyInstaller dos ejecutables: `Expurgo.exe` (ventana) y `expurgo-cli.exe` (línea de órdenes). El resultado queda en `build/dist/Expurgo/` y se copia a la carpeta indicada en la variable `$deploy` de `build.ps1`, sin tocar las carpetas `datos\` ni `Cache_Archivo\` que ya hubiera en ella.
+El script crea el entorno `.venv` si no existe, instala las dependencias, ejecuta las pruebas y compila con PyInstaller dos ejecutables: `Expurgo.exe` (ventana) y `expurgo-cli.exe` (línea de órdenes). El resultado queda en `app/build/dist/Expurgo/` y se copia a la carpeta indicada en la variable `$deploy` de `build.ps1`, sin tocar las carpetas `datos\` ni `Cache_Archivo\` que ya hubiera en ella.
 
 ## Desarrollo y pruebas
 
-Requisitos: Python 3.12 en Windows.
+Requisitos: Python 3.12 en Windows. El programa está en `app/`, y desde ahí se lanzan todas las órdenes de este documento.
 
 ```
 python -m venv .venv

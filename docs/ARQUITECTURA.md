@@ -31,7 +31,7 @@ No hace: archivos de previsualización de render (`Adobe Premiere Pro Preview Fi
 | `cli` | Órdenes `analizar`, `purgar` y `fotos`. | `servicio`, `recuperacion` (y `cache`, `config` para sus errores) | docs/modulos/cli.md |
 | `ui` | Ventana pywebview, puente JS↔Python e interfaz HTML/CSS/JS. | `servicio` (y `cache`, `config` para errores y `data_dir`) | docs/modulos/ui.md |
 
-Paquete Python `expurgo/` (un fichero por módulo, `ui` es subpaquete). Pruebas en `tests/`.
+El programa está en `app/`: paquete Python `expurgo/` (un fichero por módulo, `ui` es subpaquete), pruebas en `tests/` e iconos en `recursos/`. En este documento y en los de `modulos/`, las rutas que empiezan por `expurgo/`, `tests/`, `recursos/`, `build/` o `tmp/` parten de `app/`.
 
 Sin dependencias circulares.
 
