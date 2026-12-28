@@ -8,7 +8,7 @@
   --win-border: #222327;
   --line: #232528;
   --line-soft: #1c1d20;
-  --line-active: #56697a;
+  --line-active: #56705f;
   --track: #2a2c30;
   /* Texto */
   --text: #e3e4e6;
@@ -16,12 +16,12 @@
   --faint: #44474c;
   --title: #989ba1;
   --title-active: #e3e4e6;
-  /* Acento: acero = se conserva, foco */
-  --keep: #8db4cf;
-  --keep-deep: #5f8299;
-  --keep-line: rgba(141,180,207,.32);
-  --focus: #8db4cf;
-  --sw-keep: #8db4cf;
+  /* Acento: el verde de la marca = se conserva, foco */
+  --keep: #86c79b;
+  --keep-deep: #579370;
+  --keep-line: rgba(134,199,155,.32);
+  --focus: #86c79b;
+  --sw-keep: #86c79b;
   /* Rojo terroso apagado: solo lo que se purga */
   --purge: #cf8577;
   --purge-bg: #8c4236;
@@ -29,6 +29,10 @@
   --purge-ink: #f6eeec;
   --purge-kbd: rgba(0,0,0,.22);
   --warn: #e3e4e6;
+  /* Luces de aviso: los dos únicos tonos vivos de la interfaz */
+  --lamp-open: #ff5c47;
+  --lamp-writing: #ffb938;
+  --lamp-ink: #141517;
   --hist-max: #e3e4e6;
   --hatch-gap: rgba(20,21,23,.85);
   /* Controles */
@@ -41,9 +45,9 @@
   --mask-solid: #000000;
   --shadow: rgba(0, 0, 0, 0.55);
   /* Tonos de proyectos y bloques del mapa */
-  --serie-0: hsl(205 30% 76%);
-  --serie-1: hsl(205 30% 69%);
-  --serie-2: hsl(205 30% 62%);
+  --serie-0: hsl(140 28% 76%);
+  --serie-1: hsl(140 28% 67%);
+  --serie-2: hsl(140 27% 58%);
   --serie-3: hsl(220 6% 58%);
   --serie-4: hsl(220 6% 50%);
   --serie-5: hsl(30 7% 52%);
@@ -57,8 +61,8 @@
   --hist-4: #81848a;
   --hist-5: #6d7076;
   /* Medidas */
-  --gap: 14px;
-  --pad: 16px;
+  --gap: 24px;
+  --pad: 24px;
   --radius: 6px;
   --mono: "Cascadia Code", "Cascadia Mono", Consolas, monospace;
 }

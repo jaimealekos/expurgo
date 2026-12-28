@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
+
+from expurgo.ui.app import Api
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "expurgo" / "ui" / "web" / "index.html"
@@ -11,15 +15,15 @@ OUTPUT = ROOT / "tmp" / "ui_demo.html"
 
 def build_html(source_text: str) -> str:
     """Cambia las rutas de index.html y añade el servicio simulado de la demo."""
-    html = source_text
-    html = html.replace('href="tema.css"', 'href="../expurgo/ui/web/tema.css"')
-    html = html.replace('href="estilo.css"', 'href="../expurgo/ui/web/estilo.css"')
-    html = html.replace('src="app.js"', 'src="../expurgo/ui/web/app.js"')
-    html = html.replace(
+    html = re.sub(
+        r'(href|src)="([\w-]+\.(?:css|js))"', r'\1="../expurgo/ui/web/\2"', source_text
+    )
+    about = json.dumps(Api.about(None), ensure_ascii=False)
+    return html.replace(
         "</body>",
+        f"  <script>window.demoAbout = {about};</script>\n"
         '  <script src="../tests/ui_demo.js"></script>\n</body>',
     )
-    return html
 
 
 def main() -> None:

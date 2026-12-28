@@ -1,6 +1,5 @@
 # Módulo `proyectos`
 
-Nivel: normal.
 Responsabilidad: obtener el conjunto de medios originales que usa un proyecto `.prproj`, con un índice en disco para no releer proyectos que no han cambiado.
 
 ## Ficheros
@@ -12,6 +11,7 @@ Un `.prproj` es XML UTF-8 comprimido con gzip (empieza por los bytes `1f 8b`). P
 
 ## Interfaz pública
 ```python
+INDEX_VERSION = 2   # formato del índice; una entrada de otra versión se relee
 MEDIA_TAG_RE = re.compile(r"<ActualMediaFilePath>([^<]+)</ActualMediaFilePath>")
 
 class ProjectReadError(Exception): ...
@@ -24,12 +24,14 @@ class ProjectIndex:
     def forget(self, prproj_path: str) -> None
 ```
 - `read_project_media(path)`: devuelve el conjunto de rutas de medios aplicando `expurgo.cache.norm` a cada una.
-- `ProjectIndex(index_dir)`: crea `index_dir` si falta. Cada proyecto se guarda en `index_dir/<sha1 hex de norm(prproj_path) en UTF-8>.json` con `{"path": <ruta>, "size": <int>, "mtime": <float>, "media": [<rutas norm ordenadas>]}`.
+- `ProjectIndex(index_dir)`: crea `index_dir` si falta. Cada proyecto se guarda en `index_dir/<sha1 hex de norm(prproj_path) en UTF-8>.json` con `{"version": INDEX_VERSION, "path": <ruta>, "size": <int>, "mtime": <float>, "media": [<rutas norm ordenadas>]}`.
 - `media(path)`: si el índice tiene entrada con el mismo `size` y `mtime` (`os.stat`) que el fichero actual, devuelve esos medios sin abrir el `.prproj`; si no, llama a `read_project_media`, guarda la entrada (escritura atómica: `.tmp` + `os.replace`) y devuelve. Una entrada de índice ilegible (JSON corrupto) se trata como inexistente y se reescribe.
 - `forget(path)`: borra la entrada del índice si existe.
 
 ## Errores
 - `ProjectReadError("No se puede leer el proyecto <ruta>: <motivo>")` si el fichero no existe, no se puede abrir o el gzip está corrupto (`OSError`, `EOFError`, `gzip.BadGzipFile`).
+
+- `ProjectReadError` también si falta la raíz `<PremiereData` o su cierre (vacío, a ceros o cortado): nunca se lee como proyecto sin medios.
 
 ## Dependencias
 - Internas: `expurgo.cache.norm`. Externas: ninguna.

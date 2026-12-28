@@ -224,3 +224,38 @@ def test_forget_forces_reread(tmp_path, monkeypatch):
     assert len(calls) == 2
     index.forget(project_path)
     index.forget(project_path)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"",
+        b"\0" * 4096,
+        gzip.compress(b""),
+        MEDIA_XML.replace("</PremiereData>", "").encode("utf-8"),
+        b"<OtraCosa></OtraCosa>",
+    ],
+    ids=["vacio", "ceros", "gzip-vacio", "sin-cierre", "otra-raiz"],
+)
+def test_project_without_root_or_close_raises_read_error(tmp_path, data):
+    path = tmp_path / "roto.prproj"
+    path.write_bytes(data)
+
+    with pytest.raises(ProjectReadError, match="PremiereData"):
+        read_project_media(str(path))
+
+
+def test_index_from_older_format_is_reread(tmp_path):
+    path = tmp_path / "a.prproj"
+    path.write_text(MEDIA_XML, encoding="utf-8")
+    index_dir = tmp_path / "indice"
+    index = ProjectIndex(str(index_dir))
+    expected = index.media(str(path))
+    entry = next(index_dir.glob("*.json"))
+    old = json.loads(entry.read_text(encoding="utf-8"))
+    del old["version"]
+    old["media"] = []
+    entry.write_text(json.dumps(old), encoding="utf-8")
+
+    assert index.media(str(path)) == expected
+    assert expected

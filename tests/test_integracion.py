@@ -2,12 +2,13 @@
 
 import gzip
 import json
+import re
 from pathlib import Path
 from xml.sax.saxutils import escape
 
 import pytest
 
-from expurgo import cli, config, deteccion, plan, purga, servicio
+from expurgo import cli, config, deteccion, fotos, plan, purga, recuperacion, servicio
 
 from tests.fabrica import make_file, make_mcdb
 
@@ -19,6 +20,7 @@ GUID_BETA = "22222222-2222-2222-2222-222222222222"
 def datos(tmp_path, monkeypatch):
     data_dir = tmp_path / "datos"
     monkeypatch.setenv("EXPURGO_DATOS", str(data_dir))
+    monkeypatch.setattr(config, "app_dir", lambda: str(tmp_path / "app"))
     monkeypatch.setattr(deteccion, "find_cache_locations", lambda: [])
     monkeypatch.setattr(deteccion, "recent_projects", lambda: [])
     monkeypatch.setattr(deteccion, "running_adobe_apps", lambda: [])
@@ -32,7 +34,7 @@ def make_prproj(path: Path, media=()) -> Path:
         for item in media
     )
     with gzip.open(path, "wt", encoding="utf-8") as handle:
-        handle.write(body)
+        handle.write(f"<PremiereData>\n{body}\n</PremiereData>\n")
     return path
 
 
@@ -185,6 +187,12 @@ def assert_beta_purged(scenario: dict) -> None:
         "old_unreferenced",
     ):
         assert not scenario[key].exists(), f"debía borrarse {key}"
+
+
+def undo_shown(svc):
+    """Deshace la recuperación que muestra la vista general."""
+    shown = svc.photos.overview()["undo"]
+    return svc.photos.undo(shown["title"], shown["created"])
 
 
 def test_servicio_recorrido_completo(tmp_path, datos, monkeypatch):
@@ -438,3 +446,375 @@ def test_cli_recorrido_completo(tmp_path, datos, monkeypatch, capsys):
     assert records[0]["ficheros"] == 5
     assert records[0]["fichas"] == 2
     assert records[0]["omitidos"] == 0
+
+
+def managed_state(root: Path) -> dict[str, tuple[bytes, int]]:
+    """Contenido y fecha de modificación de cada fichero gestionado, por clave."""
+    state: dict[str, tuple[bytes, int]] = {}
+    for key, item in fotos.walk_cache(str(root)).items():
+        path = root.joinpath(*item.rel.split("\\"))
+        state[key] = (path.read_bytes(), item.mtime_ns)
+    return state
+
+
+def tree_state(root: Path) -> dict[str, tuple[bytes, int]]:
+    """Contenido y fecha de todos los ficheros de un árbol."""
+    state: dict[str, tuple[bytes, int]] = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_file():
+            rel = path.relative_to(root).as_posix()
+            state[rel] = (path.read_bytes(), path.stat().st_mtime_ns)
+    return state
+
+
+def assert_cache_matches_photo(cache_root: Path, photo_folder: Path) -> None:
+    """La caché y la foto tienen los mismos ficheros gestionados, byte a byte."""
+    cached = managed_state(cache_root)
+    stored = managed_state(photo_folder / "cache")
+    assert cached.keys() == stored.keys()
+    for key, (content, mtime) in stored.items():
+        assert cached[key][0] == content, f"contenido distinto en {key}"
+        assert abs(cached[key][1] - mtime) <= fotos.MTIME_TOLERANCE_NS
+
+
+def setup_service(tmp_path: Path, monkeypatch) -> tuple:
+    scenario = make_scenario(tmp_path)
+    archive = tmp_path / "archivo"
+    monkeypatch.setattr(
+        deteccion,
+        "recent_projects",
+        lambda: [str(scenario["alpha_project"]), str(scenario["beta_project"])],
+    )
+    svc = servicio.Expurgo()
+    svc.set_cache_dir(str(scenario["cache"]))
+    svc.photos.set_archive_dir(str(archive))
+    return svc, scenario, archive
+
+
+def setup_clean_photo(tmp_path: Path, monkeypatch) -> tuple:
+    svc, scenario, archive = setup_service(tmp_path, monkeypatch)
+    svc.analyze()
+    svc.set_keep(
+        [
+            {
+                "kind": "project",
+                "key": str(scenario["alpha_project"]),
+                "keep": True,
+            }
+        ]
+    )
+    result = svc.photos.create("limpia", True, "nota de prueba")
+    return svc, scenario, result, archive
+
+
+def test_foto_limpia_recorrido_completo_y_suciedad_a_cero(
+    tmp_path, datos, monkeypatch
+):
+    svc, scenario, created, archive = setup_clean_photo(tmp_path, monkeypatch)
+    cache_root = scenario["cache"]
+    photo = created["photo"]
+    title = photo["title"]
+    assert re.match(r"^\d{4}\.\d{2}\.\d{2} - limpia$", title)
+    assert photo["is_reference"] is True
+    assert created["overview"]["reference"] == title
+    folder = Path(photo["folder"])
+    assert folder.name == title
+    desc = folder / "descripcion.md"
+    assert desc.is_file()
+    text = desc.read_text(encoding="utf-8")
+    assert title in text and "Alpha" in text and "nota de prueba" in text
+    contents = fotos.load_contents(fotos.get_photo(str(archive), title))
+    assert any(key.endswith("alpha.cfa") for key in contents.files)
+    assert not any(key.endswith("beta.cfa") for key in contents.files)
+
+    extra = Path(
+        make_file(str(cache_root / "Media Cache Files" / "sucio.cfa"), 55)
+    )
+    scenario["alpha_wal"].unlink()
+    scenario["alpha_cfa"].write_bytes(b"contenido cambiado" * 5)
+
+    view = svc.analyze()
+    dirt = view["dirt"]
+    assert dirt is not None
+    assert dirt["reference"] == title
+    assert dirt["extra_files"] >= 2
+    assert dirt["extra_bytes"] >= 55
+    assert dirt["missing_files"] == 1
+    assert dirt["missing_bytes"] == 10
+
+    diff = svc.photos.compare(title, recuperacion.MODE_EXACT)
+    assert diff["same"] is False
+    assert diff["remove"] >= 1
+    assert diff["add"] == 1
+    # `alpha.cfa` y la base `.prmdc2`, que se sustituye entera con su `-wal`.
+    assert diff["replace"] == 2
+    restored = svc.photos.restore(diff["fingerprint"])
+    assert restored["result"]["removed"] >= 1
+    assert not extra.exists()
+    assert_cache_matches_photo(cache_root, folder)
+
+    after = svc.analyze()
+    dirt_after = after["dirt"]
+    assert dirt_after["extra_files"] == 0
+    assert dirt_after["extra_bytes"] == 0
+    assert dirt_after["missing_files"] == 0
+    assert dirt_after["missing_bytes"] == 0
+
+
+def test_deshacer_recuperacion_vuelve_al_estado_sucio(tmp_path, datos, monkeypatch):
+    svc, scenario, created, archive = setup_clean_photo(tmp_path, monkeypatch)
+    cache_root = scenario["cache"]
+    title = created["photo"]["title"]
+    Path(make_file(str(cache_root / "Media Cache Files" / "sucio.cfa"), 55))
+    scenario["alpha_wal"].unlink()
+    scenario["alpha_cfa"].write_bytes(b"otro contenido" * 4)
+    dirty = managed_state(cache_root)
+
+    svc.analyze()
+    diff = svc.photos.compare(title, recuperacion.MODE_EXACT)
+    svc.photos.restore(diff["fingerprint"])
+    assert_cache_matches_photo(cache_root, Path(created["photo"]["folder"]))
+
+    overview = undo_shown(svc)
+    assert overview["undo"] is None
+    restored = managed_state(cache_root)
+    assert restored.keys() == dirty.keys()
+    for key, (content, mtime) in dirty.items():
+        assert restored[key][0] == content, f"contenido distinto en {key}"
+        assert restored[key][1] == mtime, f"fecha distinta en {key}"
+
+
+def test_purgar_tras_foto_completa_y_recuperarla_trae_todo(
+    tmp_path, datos, monkeypatch
+):
+    svc, scenario, archive = setup_service(tmp_path, monkeypatch)
+    cache_root = scenario["cache"]
+    svc.analyze()
+    created = svc.photos.create("todo", False, "")
+    title = created["photo"]["title"]
+    before = managed_state(cache_root)
+
+    simulated = svc.simulate()
+    svc.purge(simulated["fingerprint"])
+    after_purge = managed_state(cache_root)
+    assert len(after_purge) < len(before)
+    assert set(after_purge) <= set(before)
+
+    svc.analyze()
+    diff = svc.photos.compare(title, recuperacion.MODE_EXACT)
+    assert diff["remove"] == 0
+    assert diff["replace"] == 0
+    assert diff["add"] == len(before) - len(after_purge)
+    svc.photos.restore(diff["fingerprint"])
+
+    restored = managed_state(cache_root)
+    assert restored.keys() == before.keys()
+    for key, (content, _mtime) in before.items():
+        assert restored[key][0] == content, f"contenido distinto en {key}"
+
+
+def test_recuperacion_parcial_trae_lo_elegido_y_no_quita_nada(
+    tmp_path, datos, monkeypatch
+):
+    svc, scenario, archive = setup_service(tmp_path, monkeypatch)
+    cache_root = scenario["cache"]
+    svc.analyze()
+    created = svc.photos.create("todo", False, "")
+    title = created["photo"]["title"]
+    scenario["alpha_cfa"].unlink()
+    scenario["alpha_pek"].unlink()
+    scenario["beta_cfa"].unlink()
+    dirt = Path(make_file(str(cache_root / "Media Cache Files" / "sucio.cfa"), 33))
+
+    diff = svc.photos.compare(
+        title,
+        recuperacion.MODE_PARTIAL,
+        [{"kind": "project", "key": str(scenario["alpha_project"])}],
+    )
+    assert diff["mode"] == recuperacion.MODE_PARTIAL
+    assert diff["remove"] == 0 and diff["remove_bytes"] == 0
+    assert diff["add"] == 2
+    assert diff["copy_bytes"] == 100 + 30
+
+    restored = svc.photos.restore(diff["fingerprint"])
+    assert restored["result"]["removed"] == 0
+    assert scenario["alpha_cfa"].exists()
+    assert scenario["alpha_pek"].exists()
+    assert not scenario["beta_cfa"].exists()
+    assert dirt.exists()
+
+
+def test_modo_conservar_no_toca_la_cache_del_proyecto_marcado(
+    tmp_path, datos, monkeypatch
+):
+    svc, scenario, created, archive = setup_clean_photo(tmp_path, monkeypatch)
+    cache_root = scenario["cache"]
+    title = created["photo"]["title"]
+    new_cfa = Path(
+        make_file(str(cache_root / "Media Cache Files" / "Alpha_nueva.cfa"), 60)
+    )
+    new_mcdb = Path(
+        make_mcdb(
+            cache_root,
+            "Alpha_nueva",
+            str(scenario["alpha_media"]),
+            [str(new_cfa)],
+        )
+    )
+    dirt = Path(make_file(str(cache_root / "Media Cache Files" / "sucio.cfa"), 30))
+    new_state = (
+        new_cfa.read_bytes(),
+        new_cfa.stat().st_mtime_ns,
+        new_mcdb.read_bytes(),
+        new_mcdb.stat().st_mtime_ns,
+    )
+
+    view = svc.analyze()
+    assert view["dirt"]["extra_bytes"] >= 90
+    diff = svc.photos.compare(title, recuperacion.MODE_KEEP)
+    assert diff["mode"] == recuperacion.MODE_KEEP
+    assert diff["remove"] >= 1
+    svc.photos.restore(diff["fingerprint"])
+
+    assert not dirt.exists()
+    assert new_cfa.exists() and new_mcdb.exists()
+    assert (
+        new_cfa.read_bytes(),
+        new_cfa.stat().st_mtime_ns,
+        new_mcdb.read_bytes(),
+        new_mcdb.stat().st_mtime_ns,
+    ) == new_state
+    assert scenario["alpha_cfa"].exists()
+    assert scenario["alpha_mcdb"].exists()
+
+
+def test_apps_de_adobe_abiertas_rechazan_operaciones_sin_tocar_disco(
+    tmp_path, datos, monkeypatch
+):
+    svc, scenario, created, archive = setup_clean_photo(tmp_path, monkeypatch)
+    cache_root = scenario["cache"]
+    title = created["photo"]["title"]
+    monkeypatch.setattr(
+        deteccion, "running_adobe_apps", lambda: ["Adobe Premiere Pro.exe"]
+    )
+    cache_before = tree_state(cache_root)
+    archive_before = tree_state(archive)
+
+    with pytest.raises(servicio.PurgeBlocked):
+        svc.photos.create("otra", False, "")
+    assert tree_state(cache_root) == cache_before
+    assert tree_state(archive) == archive_before
+
+    with pytest.raises(servicio.PurgeBlocked):
+        svc.photos.update(title)
+    assert tree_state(cache_root) == cache_before
+    assert tree_state(archive) == archive_before
+
+    extra = Path(
+        make_file(str(cache_root / "Media Cache Files" / "sucio.cfa"), 44)
+    )
+    dirty_cache = tree_state(cache_root)
+    diff = svc.photos.compare(title, recuperacion.MODE_EXACT)
+    assert tree_state(cache_root) == dirty_cache
+    with pytest.raises(servicio.PurgeBlocked):
+        svc.photos.restore(diff["fingerprint"])
+    assert tree_state(cache_root) == dirty_cache
+    assert extra.exists()
+    assert not (cache_root / recuperacion.WORK_DIR).exists()
+    assert not (cache_root / recuperacion.UNDO_DIR).exists()
+
+    monkeypatch.setattr(deteccion, "running_adobe_apps", lambda: [])
+    svc.photos.restore(diff["fingerprint"])
+    assert not extra.exists()
+    restored_cache = tree_state(cache_root)
+    monkeypatch.setattr(
+        deteccion, "running_adobe_apps", lambda: ["Adobe Premiere Pro.exe"]
+    )
+    with pytest.raises(servicio.PurgeBlocked):
+        undo_shown(svc)
+    assert tree_state(cache_root) == restored_cache
+    assert not extra.exists()
+
+    monkeypatch.setattr(deteccion, "running_adobe_apps", lambda: [])
+    undo_shown(svc)
+    assert extra.exists()
+
+
+def test_fichero_ajeno_en_la_raiz_sobrevive_a_recuperar_y_deshacer(
+    tmp_path, datos, monkeypatch
+):
+    svc, scenario, archive = setup_service(tmp_path, monkeypatch)
+    cache_root = scenario["cache"]
+    foreign = cache_root / "ajeno.txt"
+    foreign.write_bytes(b"fichero ajeno a las subcarpetas gestionadas")
+    foreign_mtime = foreign.stat().st_mtime_ns
+    svc.analyze()
+    created = svc.photos.create("todo", False, "")
+    title = created["photo"]["title"]
+    extra = Path(make_file(str(cache_root / "Media Cache Files" / "sucio.cfa"), 21))
+
+    diff = svc.photos.compare(title, recuperacion.MODE_EXACT)
+    svc.photos.restore(diff["fingerprint"])
+    assert foreign.read_bytes() == b"fichero ajeno a las subcarpetas gestionadas"
+    assert foreign.stat().st_mtime_ns == foreign_mtime
+    assert not extra.exists()
+
+    undo_shown(svc)
+    assert foreign.read_bytes() == b"fichero ajeno a las subcarpetas gestionadas"
+    assert foreign.stat().st_mtime_ns == foreign_mtime
+    assert extra.exists()
+
+
+def test_cli_fotos_crear_listar_y_recuperar_con_o_sin_ejecutar(
+    tmp_path, datos, monkeypatch, capsys
+):
+    scenario = make_scenario(tmp_path)
+    cache_root = scenario["cache"]
+    monkeypatch.setattr(
+        deteccion,
+        "recent_projects",
+        lambda: [str(scenario["alpha_project"]), str(scenario["beta_project"])],
+    )
+    pristine = tree_state(cache_root)
+    code = cli.main(
+        ["fotos", "crear", "Base", "--nota", "desde consola", "--cache", str(cache_root)]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "Título:" in out and "Base" in out
+    assert tree_state(cache_root) == pristine
+    photos = fotos.list_photos(config.default_archive_dir())
+    assert len(photos) == 1
+    title = photos[0].title
+    assert re.match(r"^\d{4}\.\d{2}\.\d{2} - Base$", title)
+    folder = Path(photos[0].folder)
+    assert (folder / "descripcion.md").is_file()
+    assert title in (folder / "descripcion.md").read_text(encoding="utf-8")
+
+    code = cli.main(["fotos", "listar", "--cache", str(cache_root)])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert title in out
+    assert str(config.default_archive_dir()) in out
+    assert tree_state(cache_root) == pristine
+
+    extra = Path(make_file(str(cache_root / "Media Cache Files" / "sucio.cfa"), 66))
+    scenario["alpha_wal"].unlink()
+    dirty = tree_state(cache_root)
+    code = cli.main(["fotos", "recuperar", title, "--cache", str(cache_root)])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "no se ha cambiado nada" in out
+    assert tree_state(cache_root) == dirty
+    assert not (cache_root / recuperacion.UNDO_DIR).exists()
+
+    code = cli.main(
+        ["fotos", "recuperar", title, "--ejecutar", "--cache", str(cache_root)]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "Puedes deshacerlo" in out
+    assert not extra.exists()
+    assert scenario["alpha_wal"].exists()
+    assert_cache_matches_photo(cache_root, folder)
+    assert (cache_root / recuperacion.UNDO_DIR).exists()

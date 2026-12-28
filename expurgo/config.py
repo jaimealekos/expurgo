@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field
 
 DATA_ENV = "EXPURGO_DATOS"
 DEFAULT_UNREFERENCED_MIN_AGE_DAYS = 30
+ARCHIVE_FOLDER = "Cache_Archivo"
 
 
 class ConfigError(Exception):
@@ -31,6 +32,11 @@ def data_dir() -> str:
     return path
 
 
+def default_archive_dir() -> str:
+    """Carpeta de archivo de fotos por defecto, junto al programa."""
+    return os.path.join(app_dir(), ARCHIVE_FOLDER)
+
+
 def config_path() -> str:
     """Ruta del fichero de configuración dentro de la carpeta de datos."""
     return os.path.join(data_dir(), "config.json")
@@ -47,6 +53,9 @@ class Config:
     project_folders: list[str] = field(default_factory=list)
     unreferenced_min_age_days: int = DEFAULT_UNREFERENCED_MIN_AGE_DAYS
     use_recycle_bin: bool = False
+    archive_dir: str = ""
+    reference_photo: str = ""
+    dirt_limit_gb: int = 5
 
 
 def _error(path: str, reason: str) -> ConfigError:
@@ -76,6 +85,15 @@ def _parse_config(data: dict, path: str) -> Config:
     recycle = data.get("use_recycle_bin", defaults.use_recycle_bin)
     if not isinstance(recycle, bool):
         raise _error(path, "'use_recycle_bin' debe ser booleano (true/false)")
+    archive_dir = data.get("archive_dir", defaults.archive_dir)
+    if not isinstance(archive_dir, str):
+        raise _error(path, "'archive_dir' debe ser texto")
+    reference_photo = data.get("reference_photo", defaults.reference_photo)
+    if not isinstance(reference_photo, str):
+        raise _error(path, "'reference_photo' debe ser texto")
+    dirt_limit_gb = data.get("dirt_limit_gb", defaults.dirt_limit_gb)
+    if type(dirt_limit_gb) is not int or dirt_limit_gb < 0:
+        raise _error(path, "'dirt_limit_gb' debe ser un entero ≥ 0")
     return Config(
         cache_dir=cache_dir,
         keep_projects=_string_list(data, "keep_projects", path),
@@ -84,6 +102,9 @@ def _parse_config(data: dict, path: str) -> Config:
         project_folders=_string_list(data, "project_folders", path),
         unreferenced_min_age_days=min_age,
         use_recycle_bin=recycle,
+        archive_dir=archive_dir,
+        reference_photo=reference_photo,
+        dirt_limit_gb=dirt_limit_gb,
     )
 
 
@@ -91,7 +112,7 @@ def load_config(path: str | None = None) -> Config:
     """Lee la configuración; si el fichero no existe devuelve los valores por defecto."""
     target = path if path is not None else config_path()
     try:
-        with open(target, "r", encoding="utf-8") as handle:
+        with open(target, "r", encoding="utf-8-sig") as handle:
             data = json.load(handle)
     except FileNotFoundError:
         return Config()
@@ -106,8 +127,14 @@ def save_config(cfg: Config, path: str | None = None) -> None:
     """Guarda la configuración de forma atómica mediante `path + '.tmp'` y `os.replace`."""
     target = path if path is not None else config_path()
     parent = os.path.dirname(os.path.abspath(target))
-    os.makedirs(parent, exist_ok=True)
-    tmp = target + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(asdict(cfg), handle, ensure_ascii=False, indent=2)
-    os.replace(tmp, target)
+    try:
+        os.makedirs(parent, exist_ok=True)
+        tmp = target + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(asdict(cfg), handle, ensure_ascii=False, indent=2)
+        os.replace(tmp, target)
+    except OSError as exc:
+        raise ConfigError(
+            f"No se pudo guardar config.json ({target}): {exc}. "
+            "Revisa permisos y espacio."
+        ) from exc

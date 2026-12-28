@@ -2,17 +2,20 @@
 
 import os
 import threading
+import time
 
 import pytest
 
 from expurgo.cache import (
+    WRITING_WINDOW_S,
+    is_being_written,
     AnalysisCancelled,
     CacheFolderError,
     norm,
     relocate,
     scan_cache,
 )
-from tests.fabrica import make_file, make_mcdb
+from tests.fabrica import make_file, make_junction, make_mcdb
 
 
 def test_inventario_sintetico_completo(tmp_path):
@@ -29,7 +32,7 @@ def test_inventario_sintetico_completo(tmp_path):
     make_mcdb(str(root), "ficha3", r"A:\RAW\tres.mp4", [pek2])
 
     prmdc2 = make_file(
-        str(root / "Media Cache Files" / "DOCUMENTALe2cdaea2-3b1f-4837-9736-e0f60aee4e6b.prmdc2"),
+        str(root / "Media Cache Files" / "DOCUMENTAL00000000-1111-2222-3333-444444444444.prmdc2"),
         500,
     )
     wal = make_file(prmdc2 + "-wal", 50)
@@ -155,7 +158,7 @@ def test_progress_termina_cada_fase_con_hechos_igual_a_total(tmp_path):
 
 def test_nombres_con_tildes_y_espacios(tmp_path):
     root = tmp_path / "cache"
-    nombre = "Buena Muerte - Oh Jerusalén.mp3 44100.cfa"
+    nombre = "Canción de prueba - Año Nuevo.mp3 44100.cfa"
     cfa = make_file(str(root / "Media Cache Files" / nombre), 123)
     make_mcdb(str(root), "ficha", r"A:\RAW\uno.mp4", [cfa])
 
@@ -164,3 +167,126 @@ def test_nombres_con_tildes_y_espacios(tmp_path):
     assert norm(cfa) in inv.files
     assert inv.files[norm(cfa)].size == 123
     assert inv.entries[0].items == (norm(cfa),)
+
+
+def _cache_file(root, relative, age_s, now):
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x")
+    os.utime(path, (now - age_s, now - age_s))
+    return path
+
+
+@pytest.mark.parametrize(
+    "relative",
+    ["Media Cache/a.mcdb", "Media Cache Files/a.cfa", "Peak Files/2026-12-23/a.pek"],
+)
+def test_is_being_written_detects_recent_media_file(tmp_path, relative):
+    now = time.time()
+    _cache_file(tmp_path, relative, 1, now)
+    assert is_being_written(str(tmp_path), now)
+
+
+def test_is_being_written_ignores_old_future_and_project_dbs(tmp_path):
+    now = time.time()
+    _cache_file(tmp_path, "Media Cache Files/viejo.cfa", WRITING_WINDOW_S + 5, now)
+    _cache_file(tmp_path, "Media Cache Files/futuro.cfa", -3600, now)
+    guid = "00000000-1111-2222-3333-444444444444"
+    _cache_file(tmp_path, f"Media Cache Files/Demo{guid}.prmdc2-wal", 1, now)
+    assert not is_being_written(str(tmp_path), now)
+
+
+def test_is_being_written_without_folders(tmp_path):
+    assert not is_being_written(str(tmp_path / "no-existe"), time.time())
+
+
+def test_is_being_written_sees_file_still_open(tmp_path):
+    now = time.time()
+    path = _cache_file(tmp_path, "Media Cache Files/largo.cfa", 60, now)
+    assert not is_being_written(str(tmp_path), now)
+    with open(path, "ab", buffering=0) as handle:
+        handle.write(b"mas")
+        assert is_being_written(str(tmp_path), time.time())
+
+
+def test_mcdb_y_base_de_proyecto_guardan_su_fecha(tmp_path):
+    root = tmp_path / "cache"
+    item = make_file(str(root / "Media Cache Files" / "a.cfa"), 10)
+    mcdb1 = make_mcdb(str(root), "ficha1", "A:/RAW/uno.mp4", [item])
+    mcdb2 = make_mcdb(str(root), "ficha2", "A:/RAW/dos.mp4", [item])
+    os.utime(mcdb1, (1_700_000_100.0, 1_700_000_100.0))
+    os.utime(mcdb2, (1_700_000_500.0, 1_700_000_500.0))
+
+    prmdc2 = make_file(
+        str(
+            root
+            / "Media Cache Files"
+            / "DOCUMENTAL00000000-1111-2222-3333-444444444444.prmdc2"
+        ),
+        500,
+    )
+    wal = make_file(prmdc2 + "-wal", 50)
+    shm = make_file(prmdc2 + "-shm", 5)
+    os.utime(prmdc2, (1_710_000_000.0, 1_710_000_000.0))
+    os.utime(wal, (1_720_000_000.0, 1_720_000_000.0))
+    os.utime(shm, (1_715_000_000.0, 1_715_000_000.0))
+
+    inv = scan_cache(str(root))
+
+    by_path = {entry.mcdb_path: entry for entry in inv.entries}
+    assert by_path[mcdb1].mcdb_mtime == pytest.approx(1_700_000_100.0)
+    assert by_path[mcdb2].mcdb_mtime == pytest.approx(1_700_000_500.0)
+    assert len(inv.project_dbs) == 1
+    assert inv.project_dbs[0].mtime == pytest.approx(1_720_000_000.0)
+
+
+def test_norm_quita_el_prefijo_de_ruta_larga():
+    assert norm("\\\\?\\A:\\R\\a.mp4") == norm("A:\\R\\a.mp4")
+    assert norm("\\\\?\\UNC\\srv\\share\\a.mp4") == norm("\\\\srv\\share\\a.mp4")
+
+
+def test_ficha_avisa_si_falta_la_carpeta_de_sus_ficheros(tmp_path):
+    root = str(tmp_path / "cache")
+    make_file(os.path.join(root, "Peak Files", "d", "b.pek"), 5)
+    make_mcdb(root, "falta", "A:\\a.mp4", [os.path.join(root, "Media Cache Files", "a.cfa")])
+    make_mcdb(root, "normal", "A:\\b.mp4", [os.path.join(root, "Peak Files", "d", "x.pek")])
+
+    entries = {os.path.basename(e.mcdb_path): e for e in scan_cache(root).entries}
+
+    assert entries["falta.mcdb"].missing_folder is True
+    assert entries["normal.mcdb"].missing_folder is False
+
+
+def test_ficha_avisa_si_su_fichero_existe_fuera_de_la_raiz(tmp_path):
+    root = str(tmp_path / "cache")
+    os.makedirs(os.path.join(root, "Media Cache Files"))
+    outside = make_file(str(tmp_path / "otra" / "Media Cache Files" / "a.cfa"), 5)
+    make_mcdb(root, "fuera", "A:\\a.mp4", [outside])
+    make_mcdb(root, "nada", "A:\\b.mp4", [outside + "x"])
+
+    entries = {os.path.basename(e.mcdb_path): e for e in scan_cache(root).entries}
+
+    assert entries["fuera.mcdb"].external_file is True
+    assert entries["nada.mcdb"].external_file is False
+
+
+def test_ficha_avisa_si_su_carpeta_es_una_junction(tmp_path):
+    root = tmp_path / "cache"
+    target = tmp_path / "otra"
+    target.mkdir()
+    make_mcdb(str(root), "enlazada", "A:\\a.mp4", [str(root / "Peak Files" / "a.pek")])
+    make_junction(root / "Peak Files", target)
+    try:
+        assert scan_cache(str(root)).entries[0].missing_folder is True
+    finally:
+        os.rmdir(root / "Peak Files")
+
+
+def test_ficha_sin_ficheros_va_a_no_legibles(tmp_path):
+    root = str(tmp_path / "cache")
+    path = make_mcdb(root, "vacia", "A:\\a.mp4", [])
+
+    inventory = scan_cache(root)
+
+    assert inventory.entries == []
+    assert inventory.unreadable_mcdb == [path]

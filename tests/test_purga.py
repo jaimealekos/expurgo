@@ -3,16 +3,16 @@
 import json
 import os
 import re
-import subprocess
 import threading
 from datetime import datetime
 
 import pytest
 
 import expurgo.purga as purga
+from expurgo.errores import PurgeBlocked
 from expurgo.plan import Plan
 
-from tests.fabrica import make_file
+from tests.fabrica import make_file, make_junction
 
 
 def make_plan(delete_files: list[str], delete_mcdb: list[str], fingerprint: str = "huella") -> Plan:
@@ -27,16 +27,6 @@ def make_plan(delete_files: list[str], delete_mcdb: list[str], fingerprint: str 
         peak_days=[],
         fingerprint=fingerprint,
     )
-
-
-def make_junction(link, target) -> None:
-    result = subprocess.run(
-        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0 or not os.path.isjunction(str(link)):
-        pytest.skip("No se pudo crear la junction")
 
 
 def test_deletes_files_and_mcdb_with_counts(tmp_path):
@@ -304,6 +294,7 @@ def test_cancel_after_first_batch_returns_partial(tmp_path):
         plan, str(cache), False, str(log_path), progress=progress, cancel=cancel
     )
 
+    assert result.cancelled is True
     assert result.deleted_files == 200
     assert result.deleted_mcdb == 0
     assert os.path.exists(files[200])
@@ -345,3 +336,111 @@ def test_missing_cache_root_raises(tmp_path):
     plan = make_plan([], [])
     with pytest.raises(FileNotFoundError, match="La carpeta de caché no existe"):
         purga.execute_plan(plan, str(tmp_path / "no-existe"), False, str(tmp_path / "h.log"))
+
+
+def _locked_remove(monkeypatch, locked):
+    real_remove = os.remove
+
+    def fake_remove(path):
+        if purga.norm(str(path)) == purga.norm(locked):
+            raise PermissionError("acceso denegado")
+        real_remove(path)
+
+    monkeypatch.setattr(os, "remove", fake_remove)
+
+
+@pytest.mark.parametrize("use_bin", [False, True])
+def test_record_of_a_skipped_file_is_kept(tmp_path, monkeypatch, use_bin):
+    cache = tmp_path / "cache"
+    locked = make_file(str(cache / "Media Cache Files" / "bloqueado.cfa"), 10)
+    free = make_file(str(cache / "Media Cache Files" / "libre.cfa"), 20)
+    locked_db = make_file(str(cache / "Media Cache" / "bloqueado.mcdb"), 1)
+    free_db = make_file(str(cache / "Media Cache" / "libre.mcdb"), 1)
+
+    def fake_recycle(paths):
+        for path in paths:
+            if path != locked:
+                os.remove(path)
+
+    monkeypatch.setattr(purga, "_recycle", fake_recycle)
+    monkeypatch.setattr(purga, "recycle_bin_available", lambda root: True)
+    _locked_remove(monkeypatch, locked)
+    plan = make_plan([locked, free], [locked_db, free_db])
+    plan.mcdb_files = {locked_db: (locked,), free_db: (free,)}
+
+    result = purga.execute_plan(plan, str(cache), use_bin, str(tmp_path / "purgas.log"))
+
+    assert os.path.exists(locked_db)
+    assert not os.path.exists(free_db)
+    assert result.deleted_mcdb == 1
+    assert dict(result.skipped)[locked_db] == "alguno de sus ficheros no se pudo borrar"
+
+
+def test_drive_without_recycle_bin_stops_before_deleting(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    path = make_file(str(cache / "Media Cache Files" / "a.cfa"), 10)
+    monkeypatch.setattr(purga, "recycle_bin_available", lambda root: False)
+
+    with pytest.raises(PurgeBlocked, match="papelera"):
+        purga.execute_plan(make_plan([path], []), str(cache), True, str(tmp_path / "p.log"))
+
+    assert os.path.exists(path)
+    assert not (tmp_path / "p.log").exists()
+
+
+@pytest.mark.parametrize("answer", [(5, False), (0, True)])
+def test_failed_recycle_is_reported_not_counted(tmp_path, monkeypatch, answer):
+    cache = tmp_path / "cache"
+    path = make_file(str(cache / "Media Cache Files" / "a.cfa"), 10)
+    monkeypatch.setattr(purga, "recycle_bin_available", lambda root: True)
+    monkeypatch.setattr(purga, "_shell_delete", lambda source: answer)
+
+    result = purga.execute_plan(make_plan([path], []), str(cache), True, str(tmp_path / "p.log"))
+
+    assert result.deleted_files == 0
+    assert len(result.skipped) == 1
+    assert "SHFileOperationW" in result.skipped[0][1]
+
+
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+def test_history_is_written_even_if_progress_fails(tmp_path, error):
+    cache = tmp_path / "cache"
+    path = make_file(str(cache / "Media Cache Files" / "a.cfa"), 10)
+    log_path = str(tmp_path / "purgas.log")
+
+    def progress(done, total):
+        raise error("fallo")
+
+    with pytest.raises(error):
+        purga.execute_plan(make_plan([path], []), str(cache), False, log_path, progress=progress)
+
+    record = purga.read_history(log_path)[0]
+    assert record["ficheros"] == 1
+    assert record["cancelada"] is True
+
+
+def test_history_failure_is_a_warning(tmp_path):
+    cache = tmp_path / "cache"
+    path = make_file(str(cache / "Media Cache Files" / "a.cfa"), 10)
+    log_path = tmp_path / "purgas.log"
+    log_path.mkdir()
+
+    result = purga.execute_plan(make_plan([path], []), str(cache), False, str(log_path))
+
+    assert result.deleted_files == 1
+    assert "no se pudo escribir el historial" in result.warning
+
+
+def test_cancel_before_starting_deletes_nothing(tmp_path):
+    cache = tmp_path / "cache"
+    files = [make_file(str(cache / "Media Cache Files" / f"{i}.cfa"), 1) for i in range(3)]
+    cancel = threading.Event()
+    cancel.set()
+
+    result = purga.execute_plan(
+        make_plan(files, []), str(cache), False, str(tmp_path / "p.log"), cancel=cancel
+    )
+
+    assert result.cancelled is True
+    assert result.deleted_files == 0
+    assert all(os.path.exists(path) for path in files)

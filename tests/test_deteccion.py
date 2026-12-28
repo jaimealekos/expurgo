@@ -117,7 +117,7 @@ def test_parse_tasklist_csv():
         f'"{ADOBE_PROCESSES[0]}","1234","Console","1","200.000 K"\n'
         '"Adobe Media Encoder.exe","2000","Console","1","150.000 K"\n'
     )
-    assert parse_tasklist_csv(text) == list(ADOBE_PROCESSES)
+    assert parse_tasklist_csv(text) == ["Adobe Premiere Pro", "Adobe Media Encoder"]
     assert parse_tasklist_csv('"explorer.exe","100","Console","1","10.000 K"\n') == []
 
 
@@ -126,7 +126,7 @@ def test_parse_tasklist_csv_sin_repetir():
         '"Adobe Premiere Pro.exe","1","Console","1","1 K"\n'
         '"Adobe Premiere Pro.exe","2","Console","1","1 K"\n'
     )
-    assert parse_tasklist_csv(text) == ["Adobe Premiere Pro.exe"]
+    assert parse_tasklist_csv(text) == ["Adobe Premiere Pro"]
 
 
 def test_recent_projects_orden_y_filtrado(tmp_path, monkeypatch):
@@ -171,8 +171,8 @@ def test_find_cache_locations(tmp_path, monkeypatch):
     missing = tmp_path / "no_existe"
 
     entries = [
-        ("24.0", str(reg_cache)),
-        ("25.0", str(missing)),
+        ("24.0", str(reg_cache), str(reg_cache)),
+        ("25.0", str(missing), ""),
     ]
     monkeypatch.setattr(deteccion, "_registry_entries", lambda: entries)
     monkeypatch.setenv("APPDATA", str(default_root))
@@ -202,7 +202,7 @@ def test_running_adobe_apps_ok(monkeypatch):
         )
 
     monkeypatch.setattr(deteccion.subprocess, "run", fake_run)
-    assert running_adobe_apps() == ["Adobe Premiere Pro.exe"]
+    assert running_adobe_apps() == ["Adobe Premiere Pro"]
 
 
 def test_running_adobe_apps_error(monkeypatch):
@@ -228,3 +228,39 @@ def test_prefer_premiere_puts_installed_versions_first():
         CacheLocation("C:\\B", "registro · Premiere Pro 24.0"),
         CacheLocation("C:\\A", "registro · Common 27.0 (otra app de Adobe)"),
     ]
+
+
+@pytest.mark.parametrize(
+    "process, name",
+    [
+        ("AfterFX.exe", "Adobe After Effects"),
+        ("Adobe Premiere Pro (Beta).exe", "Adobe Premiere Pro (Beta)"),
+        ("Adobe Media Encoder (Beta).exe", "Adobe Media Encoder (Beta)"),
+        ("AfterFX (Beta).exe", "Adobe After Effects (Beta)"),
+    ],
+)
+def test_after_effects_y_betas_se_reconocen(process, name):
+    assert parse_tasklist_csv(f'"{process}","1","Console","1","1 K"\n') == [name]
+
+
+def test_parse_prefs_mru_unc_y_entidades():
+    text = (
+        r"<MRU.Document.1>\\?\UNC\srv\share\a.prproj</MRU.Document.1>"
+        r"<MRU.Document.2>\\?\C:\X\b &amp; c.prproj</MRU.Document.2>"
+    )
+    assert parse_prefs_mru(text) == [r"\\srv\share\a.prproj", r"C:\X\b & c.prproj"]
+
+
+def test_split_database(monkeypatch):
+    entries = [
+        ("23.0", "C:\\Junta\\", "c:\\junta"),
+        ("24.0", "C:\\Partida", "D:\\Fichas\\"),
+        ("25.0", "C:\\Sola", ""),
+    ]
+    monkeypatch.setattr(deteccion, "_registry_entries", lambda: entries)
+    assert deteccion.split_database("C:\\Junta") == ""
+    assert deteccion.split_database("c:\\partida\\") == "D:\\Fichas"
+    assert deteccion.split_database("D:\\Fichas") == "C:\\Partida"
+    assert deteccion.split_database("C:\\Sola") == ""
+    assert deteccion.split_database("C:\\Otra") == ""
+    assert deteccion.split_database("") == ""

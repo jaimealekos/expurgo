@@ -1,6 +1,5 @@
 # Módulo `config`
 
-Nivel: trivial.
 Responsabilidad: localizar la carpeta portátil de datos del programa y leer/guardar la configuración persistente.
 
 ## Ficheros
@@ -34,7 +33,7 @@ def save_config(cfg: Config, path: str | None = None) -> None
 - `app_dir()`: si `getattr(sys, "frozen", False)`, `os.path.dirname(sys.executable)`; si no, la carpeta padre del paquete `expurgo` (raíz del repositorio).
 - `data_dir()`: `os.environ[DATA_ENV]` si existe y no está vacía; si no, `os.path.join(app_dir(), "datos")`. Crea la carpeta si falta (`os.makedirs(..., exist_ok=True)`) y devuelve su ruta absoluta. Nunca usa `%APPDATA%` ni el registro: la carpeta del programa es portátil.
 - `config_path()`: `os.path.join(data_dir(), "config.json")`.
-- `load_config(path)`: `path` por defecto `config_path()`. Fichero inexistente → `Config()` por defecto. Claves desconocidas se ignoran; claves que faltan toman el valor por defecto. JSON UTF-8.
+- `load_config(path)`: `path` por defecto `config_path()`. Fichero inexistente → `Config()` por defecto. Claves desconocidas se ignoran; claves que faltan toman el valor por defecto. JSON UTF-8, con o sin BOM.
 - `save_config(cfg, path)`: escritura atómica: escribe `path + ".tmp"` (UTF-8, `ensure_ascii=False`, `indent=2`) y `os.replace` sobre `path`. Crea la carpeta padre si falta.
 
 ## Errores

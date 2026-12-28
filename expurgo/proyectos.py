@@ -11,8 +11,11 @@ import zlib
 from expurgo.cache import norm
 
 MEDIA_TAG_RE = re.compile(r"<ActualMediaFilePath>([^<]+)</ActualMediaFilePath>")
+INDEX_VERSION = 2
 
 _GZIP_MAGIC = b"\x1f\x8b"
+_ROOT_OPEN_RE = re.compile(r"<PremiereData(?:\s|>|/)")
+_ROOT_CLOSE = "</PremiereData>"
 
 
 class ProjectReadError(Exception):
@@ -27,12 +30,23 @@ def read_project_media(prproj_path: str) -> frozenset[str]:
         opener = gzip.open if is_gzip else open
         with opener(prproj_path, "rt", encoding="utf-8", errors="replace") as handle:
             media: set[str] = set()
+            found_root = False
+            found_close = False
             for line in handle:
+                if not found_root and _ROOT_OPEN_RE.search(line):
+                    found_root = True
+                if not found_close and _ROOT_CLOSE in line:
+                    found_close = True
                 for match in MEDIA_TAG_RE.finditer(line):
                     value = html.unescape(match.group(1))
                     if value.isdigit():
                         continue
                     media.add(norm(value))
+        if not found_root or not found_close:
+            raise ProjectReadError(
+                f"No se puede leer el proyecto {prproj_path}: "
+                "falta <PremiereData> o su cierre"
+            )
         return frozenset(media)
     except (OSError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
         raise ProjectReadError(f"No se puede leer el proyecto {prproj_path}: {exc}") from exc
@@ -57,6 +71,8 @@ class ProjectIndex:
             return None
         if not isinstance(data, dict):
             return None
+        if data.get("version") != INDEX_VERSION:
+            return None
         size, mtime, media = data.get("size"), data.get("mtime"), data.get("media")
         if not isinstance(size, int) or isinstance(size, bool):
             return None
@@ -75,6 +91,7 @@ class ProjectIndex:
         media: frozenset[str],
     ) -> None:
         payload = {
+            "version": INDEX_VERSION,
             "path": prproj_path,
             "size": size,
             "mtime": mtime,

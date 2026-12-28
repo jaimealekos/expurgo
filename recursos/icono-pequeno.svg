@@ -1,8 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect x="0.5" y="0.5" width="31" height="31" rx="7" fill="#17181a" stroke="#3a3e44"/>
-  <rect x="9" y="6" width="17" height="5" rx="1" fill="#97bad3"/>
-  <rect x="9" y="13.5" width="6" height="5" rx="1" fill="#97bad3"/>
-  <rect x="17" y="13.5" width="10" height="5" rx="1" fill="#cf8577"/>
-  <rect x="9" y="21" width="17" height="5" rx="1" fill="#97bad3"/>
-  <rect x="4" y="21" width="3" height="5" rx="0.5" fill="#e3e4e6"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><rect width="1024" height="1024" fill="#141517"/><g transform="translate(114.2 81.9) scale(7.1680)"><g stroke="#f3efe0" fill="none"><path d="M41.0 41.0L65.4 65.4" stroke-width="8"/><path d="M41.0 41.0L16.6 65.4" stroke-width="8"/><path d="M41.0 41.0L6.5 41.0" stroke-width="8"/><path d="M41.0 41.0L16.6 16.6" stroke-width="8"/><path d="M41.0 41.0L41.0 6.5" stroke-width="8"/></g><g fill="#f3efe0"><circle cx="65.4" cy="65.4" r="8.5"/><circle cx="16.6" cy="65.4" r="8.5"/><circle cx="6.5" cy="41.0" r="8.5"/><circle cx="16.6" cy="16.6" r="8.5"/><circle cx="41.0" cy="6.5" r="8.5"/><circle cx="77" cy="14" r="8.5"/><circle cx="95" cy="40" r="8.5"/></g><path d="M41 41Q42 82 33 120" stroke="#5fae7a" stroke-width="10.5" fill="none"/><circle cx="41" cy="41" r="13" fill="#5fae7a"/></g></svg>

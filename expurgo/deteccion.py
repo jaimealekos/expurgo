@@ -3,12 +3,30 @@
 from dataclasses import dataclass
 import csv
 import glob
+import html
 import os
 import re
 import subprocess
 import winreg
 
-ADOBE_PROCESSES = ("Adobe Premiere Pro.exe", "Adobe Media Encoder.exe")
+ADOBE_PROCESSES = (
+    "Adobe Premiere Pro.exe",
+    "Adobe Premiere Pro (Beta).exe",
+    "Adobe Media Encoder.exe",
+    "Adobe Media Encoder (Beta).exe",
+    "AfterFX.exe",
+    "AfterFX (Beta).exe",
+    "Adobe After Effects (Beta).exe",
+)
+ADOBE_PROCESS_NAMES = {
+    "Adobe Premiere Pro.exe": "Adobe Premiere Pro",
+    "Adobe Premiere Pro (Beta).exe": "Adobe Premiere Pro (Beta)",
+    "Adobe Media Encoder.exe": "Adobe Media Encoder",
+    "Adobe Media Encoder (Beta).exe": "Adobe Media Encoder (Beta)",
+    "AfterFX.exe": "Adobe After Effects",
+    "AfterFX (Beta).exe": "Adobe After Effects (Beta)",
+    "Adobe After Effects (Beta).exe": "Adobe After Effects (Beta)",
+}
 CACHE_SUBFOLDERS = ("Media Cache", "Media Cache Files", "Peak Files")
 AUTOSAVE_FOLDER = "Adobe Premiere Pro Auto-Save"
 
@@ -16,6 +34,7 @@ _MRU_PATTERN = re.compile(
     r"MRU\.Document\.(\d+)>(?:\\\\\?\\)?([^<]+?\.prproj)<", re.IGNORECASE
 )
 _LONG_PATH_PREFIX = "\\\\?\\"
+_UNC_BODY_PREFIX = "UNC\\"
 
 
 @dataclass(frozen=True)
@@ -62,9 +81,9 @@ def parse_registry_versions(entries: list[tuple[str, str]]) -> list[CacheLocatio
 ERROR_NO_MORE_ITEMS = 259  # fin de la enumeración de subclaves
 
 
-def _registry_entries() -> list[tuple[str, str]]:
-    """Lee (versión, FolderPath) de las claves Common <ver> del registro."""
-    entries: list[tuple[str, str]] = []
+def _registry_entries() -> list[tuple[str, str, str]]:
+    """Lee (versión, FolderPath, DatabasePath) de las claves Common <ver>."""
+    entries: list[tuple[str, str, str]] = []
     path = r"Software\Adobe"
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as adobe_key:
@@ -82,11 +101,19 @@ def _registry_entries() -> list[tuple[str, str]]:
                     continue
                 version = match.group(1)
                 try:
-                    with winreg.OpenKey(adobe_key, name + r"\Media Cache") as cache_key:
-                        folder, _ = winreg.QueryValueEx(cache_key, "FolderPath")
+                    cache_key = winreg.OpenKey(adobe_key, name + r"\Media Cache")
                 except FileNotFoundError:
                     continue
-                entries.append((version, folder))
+                with cache_key:
+                    try:
+                        folder, _ = winreg.QueryValueEx(cache_key, "FolderPath")
+                    except FileNotFoundError:
+                        continue
+                    try:
+                        database, _ = winreg.QueryValueEx(cache_key, "DatabasePath")
+                    except FileNotFoundError:
+                        database = ""
+                entries.append((version, folder, database))
     except FileNotFoundError:
         return []
     return entries
@@ -121,10 +148,40 @@ def prefer_premiere(locations: list[CacheLocation], versions: list[str]) -> list
     return renamed + others
 
 
+def _path_key(path: str) -> str:
+    return os.path.normcase(os.path.normpath(path.strip()))
+
+
+def split_database(cache_dir: str) -> str:
+    """Devuelve la otra carpeta si el registro separa fichas y ficheros.
+
+    `cache_dir` puede ser cualquiera de las dos.
+    """
+    if not cache_dir or not cache_dir.strip():
+        return ""
+    target = _path_key(cache_dir)
+    entries = sorted(
+        _registry_entries(),
+        key=lambda item: _version_key(item[0]),
+        reverse=True,
+    )
+    for _, folder, database in entries:
+        if not folder.strip() or not database.strip():
+            continue
+        pair = [os.path.normpath(folder.strip()), os.path.normpath(database.strip())]
+        others = [path for path in pair if _path_key(path) != target]
+        if len(others) == 1:
+            return others[0]
+    return ""
+
+
 def find_cache_locations() -> list[CacheLocation]:
+    folder_entries = [
+        (version, folder) for version, folder, _ in _registry_entries()
+    ]
     locations = prefer_premiere(
         [
-            loc for loc in parse_registry_versions(_registry_entries())
+            loc for loc in parse_registry_versions(folder_entries)
             if is_cache_folder(loc.path)
         ],
         premiere_versions(),
@@ -152,8 +209,11 @@ def parse_prefs_mru(text: str) -> list[str]:
     paths: list[str] = []
     seen: set[str] = set()
     for _, path in matches:
+        path = html.unescape(path)
         if path.startswith(_LONG_PATH_PREFIX):
             path = path[len(_LONG_PATH_PREFIX):]
+        if path.upper().startswith(_UNC_BODY_PREFIX):
+            path = "\\\\" + path[len(_UNC_BODY_PREFIX):]
         key = os.path.normcase(path)
         if key in seen:
             continue
@@ -221,7 +281,8 @@ def parse_tasklist_csv(text: str) -> list[str]:
         if row:
             present.add(row[0].strip().lower())
     return [
-        name for name in ADOBE_PROCESSES
+        ADOBE_PROCESS_NAMES[name]
+        for name in ADOBE_PROCESSES
         if name.lower() in present
     ]
 

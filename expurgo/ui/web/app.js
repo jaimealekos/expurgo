@@ -8,9 +8,11 @@
   const ROWS = 6;
   const LEVELS = ROWS * 8;
   const VERT = ["", "▁", "▂", "▃", "▄", "▅", "▆", "▇"];
+  const TWO_STEP_MIN_MS = 600;
   const STATUS_TEXT = {
     keep: "conserva",
     purge: "purga",
+    shared: "compartida",
     missing: "falta",
     error: "error",
     always: "siempre",
@@ -31,15 +33,28 @@
     simulated: false,
     fingerprint: null,
     confirmArmed: false,
+    confirmArmedAt: 0,
     confirmTimer: null,
+    pendingStart: false,
     lastAction: "analyze",
     lastAppsError: "",
+    writing: false,
+    pollingApps: false,
     started: false,
     checkableRows: [],
     groupsData: [],
+    sort: { column: null, dir: 1 },
   };
 
   const $ = (id) => document.getElementById(id);
+  let photos = null;
+
+  /** Ignora autorrepetición de tecla, doble clic y confirmaciones antes del mínimo. */
+  function allowTwoStepPress(ev, armedAt) {
+    if (ev && (ev.repeat || Number(ev.detail) > 1)) return false;
+    if (armedAt && Date.now() - armedAt < TWO_STEP_MIN_MS) return false;
+    return true;
+  }
 
   function esc(value) {
     return String(value ?? "")
@@ -55,8 +70,11 @@
       maximumFractionDigits: d,
     });
 
-  const fmtInt = (n) =>
-    Number(n || 0).toLocaleString("es-ES", { maximumFractionDigits: 0 });
+  const fmtInt = (n) => {
+    const value = Math.round(Number(n) || 0);
+    const sign = value < 0 ? "-" : "";
+    return sign + String(Math.abs(value)).replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+  };
 
   function unitScale(bytes) {
     const value = Number(bytes) || 0;
@@ -98,6 +116,21 @@
     return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
   }
 
+  /** Segundos Unix → «yy.mm.dd hh:mm:ss» en hora local; «—» si no hay fecha. */
+  function fmtStamp(seconds) {
+    const value = Number(seconds);
+    if (!value || !Number.isFinite(value)) return "—";
+    const d = new Date(value * 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getFullYear() % 100)}.${pad(d.getMonth() + 1)}.${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  // En la lista, solo el día; la hora, al pasar el puntero.
+  function whenCell(seconds) {
+    const stamp = fmtStamp(seconds);
+    return `<span class="when" title="${esc(stamp)}">${esc(stamp.split(" ")[0])}</span>`;
+  }
+
   const LEVEL_TEXT = { info: "INFO", ok: "OK", warn: "WARN", error: "ERROR" };
 
   function addLog(level, text) {
@@ -137,6 +170,7 @@
   }
 
   function errorPanelForAction() {
+    if (state.lastAction === "photos") return "Photos";
     if (["purge", "simulate", "options"].includes(state.lastAction)) return 5;
     if (state.lastAction === "keep" || state.lastAction === "projects") return 2;
     return 1;
@@ -149,7 +183,8 @@
   }
 
   async function call(fn, panel, action) {
-    state.lastAction = action;
+    if (panel !== "Photos") showPanelError("Photos", "");
+    if (action) state.lastAction = action;
     try {
       const result = await fn();
       if (
@@ -166,6 +201,23 @@
       reportError(err && err.message ? err.message : String(err), panel);
       return null;
     }
+  }
+
+  if (window.createPhotosView) {
+    photos = window.createPhotosView({
+      state,
+      $,
+      esc,
+      fmt,
+      fmtInt,
+      fmtBytes,
+      call,
+      addLog,
+      showPanelError,
+      requestCancel,
+      renderAll,
+      allowTwoStepPress,
+    });
   }
 
   /* ───────────── Paneles ───────────── */
@@ -194,7 +246,13 @@
     const row = state.popRows[Number(labelEl.dataset.pop)];
     if (!row) return;
     const path = row.kind === "project" || row.kind === "media_folder" ? row.key : row.label;
-    const status = row.status || (row.keep ? "keep" : "purge");
+    const status = rowStatus(row);
+    const used = Number(row.bytes) || 0;
+    const freed = freedBytesOf(row);
+    const sizeText =
+      !isConservedRow(row) && freed < used
+        ? `libera ${fmtBytes(freed)} de ${fmtBytes(used)}`
+        : fmtBytes(shownBytes(row));
     const pop = document.createElement("div");
     pop.className = "pathpop";
     pop.setAttribute("role", "dialog");
@@ -204,9 +262,9 @@
       <div class="pp-path">${esc(path)}</div>
       ${row.note ? `<div class="pp-note">${esc(row.note)}</div>` : ""}
       <div class="pp-foot">
-        <span>${esc(fmtBytes(row.bytes))}</span><span class="pp-sep">·</span>
+        <span>${esc(sizeText)}</span><span class="pp-sep">·</span>
         <span>${fmtInt(row.media_count)} ${row.kind === "project" || row.kind === "media_folder" ? "medios" : "elementos"}</span><span class="pp-sep">·</span>
-        <span class="state ${status === "keep" ? "keep" : status === "missing" || status === "error" ? status : "purge"}">${esc(STATUS_TEXT[status] || status)}</span>
+        <span class="state ${statusClass(status)}">${esc(rowStatusText(row))}</span>
       </div>`;
     document.body.appendChild(pop);
     placePopover(pop, labelEl);
@@ -320,6 +378,10 @@
         fichas: "fichas",
         proyectos: "proyectos",
         purga: "purga",
+        foto: "guardando la foto",
+        comparar: "comparando",
+        recuperar: "copiando de la foto",
+        medios: "buscando medios",
       };
       text.textContent = `${phaseNames[phase] || phase} ${pct} %`;
     } else if (state.busy) {
@@ -372,11 +434,46 @@
     return `${row.kind}\u0000${row.key}`;
   }
 
-  function rowColorClass(row, index) {
-    if (row.keep && row.status !== "missing" && row.status !== "error") {
+  function blockColorClass(keep, index) {
+    if (keep) {
       return `s${index % 3}`;
     }
     return `s${3 + (index % 3)}`;
+  }
+
+  function isConservedRow(row) {
+    return Boolean(row.keep) && row.status !== "missing" && row.status !== "error";
+  }
+
+  function freedBytesOf(row) {
+    return Number(row.freed_bytes ?? row.bytes) || 0;
+  }
+
+  function shownBytes(row) {
+    return isConservedRow(row) ? Number(row.bytes) || 0 : freedBytesOf(row);
+  }
+
+  function sizeTitleAttr(row) {
+    const used = Number(row.bytes) || 0;
+    if (isConservedRow(row) || shownBytes(row) === used) return "";
+    return ` title="de ${esc(fmtBytes(used))} que usa; el resto se conserva"`;
+  }
+
+  function statusClass(status) {
+    if (status === "keep") return "keep";
+    if (status === "always") return "always";
+    if (status === "missing" || status === "error") return status;
+    if (status === "shared") return "shared";
+    return "purge";
+  }
+
+  function rowBlocks(row) {
+    const blocks = [];
+    const keep = Number(row.map_keep_bytes ?? 0) || 0;
+    const purge = Number(row.map_purge_bytes ?? 0) || 0;
+    if (keep > 0) blocks.push({ bytes: keep, keep: true });
+    if (purge > 0) blocks.push({ bytes: purge, keep: false });
+    return blocks;
   }
 
   function barHtml(bytes, maxBytes, cls) {
@@ -396,6 +493,129 @@
     return `<span class="fill ${cls}">${fill}</span><span class="trk">${track}</span>`;
   }
 
+  const SORT_LABELS = {
+    keep: "cons.",
+    label: "proyecto",
+    bar: "caché",
+    bytes: "tamaño",
+    media: "medios",
+    updated: "actualizado",
+    status: "estado",
+  };
+
+  function compareText(a, b) {
+    return String(a ?? "").localeCompare(String(b ?? ""), "es", {
+      numeric: true,
+      sensitivity: "base",
+    });
+  }
+
+  function rowStatus(row) {
+    return row.status || (row.keep ? "keep" : "purge");
+  }
+
+  function rowStatusText(row) {
+    const status = rowStatus(row);
+    return STATUS_TEXT[status] || status;
+  }
+
+  function compareRows(a, b) {
+    const { column, dir } = state.sort;
+    if (!column) return 0;
+    if (column === "updated") {
+      const ua = Number(a.updated) > 0 ? Number(a.updated) : 0;
+      const ub = Number(b.updated) > 0 ? Number(b.updated) : 0;
+      if (!ua || !ub) {
+        if (!ua && !ub) return 0;
+        return ua ? -1 : 1;
+      }
+      return (ua - ub) * dir;
+    }
+    let cmp = 0;
+    if (column === "keep") {
+      cmp = Number(Boolean(a.keep)) - Number(Boolean(b.keep));
+    } else if (column === "label") {
+      cmp = compareText(a.label, b.label);
+    } else if (column === "bar" || column === "bytes") {
+      cmp = shownBytes(a) - shownBytes(b);
+    } else if (column === "media") {
+      cmp = (Number(a.media_count) || 0) - (Number(b.media_count) || 0);
+    } else if (column === "status") {
+      cmp = compareText(rowStatusText(a), rowStatusText(b));
+    }
+    return cmp * dir;
+  }
+
+  function compareGroups(a, b) {
+    const specialA = a.name === "Especiales";
+    const specialB = b.name === "Especiales";
+    if (specialA !== specialB) return specialA ? 1 : -1;
+    const { column, dir } = state.sort;
+    if (!column) return 0;
+    if (column === "label") return compareText(a.name, b.name) * dir;
+    if (column === "updated") {
+      if (a.hasDate !== b.hasDate) return a.hasDate ? -1 : 1;
+      if (!a.hasDate && !b.hasDate) return 0;
+    }
+    const rowA = a.rows[0];
+    const rowB = b.rows[0];
+    if (!rowA || !rowB) return 0;
+    return compareRows(rowA, rowB);
+  }
+
+  function buildSortedGroups(rows) {
+    const byGroup = new Map();
+    for (const row of rows) {
+      const name = row.group || "";
+      if (!byGroup.has(name)) byGroup.set(name, []);
+      byGroup.get(name).push(row);
+    }
+    const groups = [...byGroup.entries()].map(([name, groupRows]) => {
+      const sortedRows = state.sort.column
+        ? [...groupRows].sort(compareRows)
+        : groupRows.slice();
+      return {
+        name,
+        rows: sortedRows,
+        hasDate: sortedRows.some((row) => Number(row.updated) > 0),
+      };
+    });
+    groups.sort(compareGroups);
+    return groups;
+  }
+
+  function renderSortHeaders() {
+    document.querySelectorAll(".colhead .sort").forEach((button) => {
+      const column = button.dataset.sort;
+      const label = SORT_LABELS[column] || column;
+      const active = state.sort.column === column;
+      const order = active
+        ? state.sort.dir > 0
+          ? "ascendente"
+          : "descendente"
+        : "orden original";
+      button.setAttribute("aria-label", `Ordenar por ${label} · ${order}`);
+      button.classList.toggle("active", active);
+      const arrow = button.querySelector(".arrow");
+      if (arrow) {
+        arrow.textContent = active ? (state.sort.dir > 0 ? "▲" : "▼") : "";
+      }
+    });
+  }
+
+  function cycleSort(column) {
+    if (!column) return;
+    if (state.sort.column !== column) {
+      state.sort = { column, dir: 1 };
+    } else if (state.sort.dir > 0) {
+      state.sort = { column, dir: -1 };
+    } else {
+      state.sort = { column: null, dir: 1 };
+    }
+    renderSortHeaders();
+    renderRows();
+  }
+
   function renderRows() {
     const rowsEl = $("rows");
     const metaEl = $("projectsMeta");
@@ -409,8 +629,12 @@
       return;
     }
 
-    state.checkableRows = rows.filter(
-      (r) => r.kind === "project" || r.kind === "media_folder"
+    const sortedGroups = buildSortedGroups(rows);
+    state.checkableRows = sortedGroups
+      .flatMap((group) => group.rows)
+      .filter((r) => r.kind === "project" || r.kind === "media_folder");
+    const checkableIndexByRow = new Map(
+      state.checkableRows.map((row, index) => [row, index])
     );
     if (
       !state.cursorKey ||
@@ -421,33 +645,25 @@
         : null;
     }
 
-    const maxBytes = Math.max(1, ...rows.map((r) => Number(r.bytes) || 0));
-    const groups = [];
-    const byGroup = new Map();
-    for (const row of rows) {
-      const name = row.group || "";
-      if (!byGroup.has(name)) {
-        byGroup.set(name, []);
-        groups.push(name);
-      }
-      byGroup.get(name).push(row);
-    }
-
+    const maxBytes = Math.max(1, ...rows.map(shownBytes));
     state.groupsData = [];
     let html = "";
     const reopenKey = state.popKey;
     closePathPopover();
     state.popRows = [];
-    groups.forEach((groupName) => {
-      const groupRows = byGroup.get(groupName) || [];
+    sortedGroups.forEach((group) => {
+      const groupName = group.name;
+      const groupRows = group.rows;
       const checkable = groupRows.filter(
         (r) => r.kind === "project" || r.kind === "media_folder"
       );
       const groupIndex = state.groupsData.length;
-      const rowIndices = checkable.map((r) =>
-        state.checkableRows.findIndex((c) => keyOf(c) === keyOf(r))
-      );
+      const rowIndices = checkable.map((r) => checkableIndexByRow.get(r));
       state.groupsData.push({ name: groupName, rowIndices });
+      const groupUpdated = Math.max(
+        0,
+        ...groupRows.map((r) => Number(r.updated) || 0)
+      );
 
       const keepCount = checkable.filter((r) => r.keep).length;
       const allKeep = checkable.length > 0 && keepCount === checkable.length;
@@ -455,18 +671,29 @@
       const collapsed = state.collapsed.has(groupName);
       // Los proyectos comparten medios: su suma contaría dos veces la misma caché.
       const overlapping = groupRows.some((r) => r.kind === "project");
-      const groupBytes = groupRows.reduce((s, r) => s + (Number(r.bytes) || 0), 0);
+      const groupBytes = groupRows.reduce((s, r) => s + shownBytes(r), 0);
       const groupMedia = groupRows.reduce(
         (s, r) => s + (Number(r.media_count) || 0),
         0
       );
       const groupSizeText = overlapping ? "" : fmtBytes(groupBytes);
       const groupMediaText = overlapping ? "" : fmtInt(groupMedia);
-      const stateClass = allKeep ? "keep" : keepCount === 0 ? "purge" : "mixed";
+      const allShared =
+        checkable.length > 0 &&
+        checkable.every((r) => rowStatus(r) === "shared");
+      const stateClass = allKeep
+        ? "keep"
+        : keepCount === 0
+        ? allShared
+          ? "shared"
+          : "purge"
+        : "mixed";
       const stateText = allKeep
         ? "conserva"
         : keepCount === 0
-        ? "purga"
+        ? allShared
+          ? "compartida"
+          : "purga"
         : `${keepCount}/${checkable.length}`;
       const isProjectGroup =
         checkable.length > 0 && checkable.every((r) => r.kind === "project");
@@ -474,10 +701,6 @@
         ? `proyecto${checkable.length === 1 ? "" : "s"}`
         : `elemento${checkable.length === 1 ? "" : "s"}`;
       const allUnit = `elemento${groupRows.length === 1 ? "" : "s"}`;
-
-      if (groupName === "Especiales") {
-        html += `<div class="rule" aria-hidden="true"></div>`;
-      }
 
       const expanded = collapsed ? "false" : "true";
       if (checkable.length > 0) {
@@ -489,6 +712,7 @@
           <span></span>
           <span class="size">${esc(groupSizeText)}</span>
           <span class="num">${esc(groupMediaText)}</span>
+          ${whenCell(groupUpdated)}
           <span class="state ${stateClass}">${stateText}</span>
         </div>`;
       } else {
@@ -499,6 +723,7 @@
           <span></span>
           <span class="size">${esc(groupSizeText)}</span>
           <span class="num">${esc(groupMediaText)}</span>
+          ${whenCell(groupUpdated)}
           <span class="state">—</span>
         </div>`;
       }
@@ -507,20 +732,18 @@
 
       for (const row of groupRows) {
         const key = keyOf(row);
-        const checkableIndex = checkable.some((r) => keyOf(r) === key)
-          ? state.checkableRows.findIndex((r) => keyOf(r) === key)
+        const checkableIndex = checkableIndexByRow.has(row)
+          ? checkableIndexByRow.get(row)
           : -1;
-        const status = row.status || (row.keep ? "keep" : "purge");
+        const status = rowStatus(row);
         const stateTextRow = STATUS_TEXT[status] || status;
-        const stateClassRow =
+        const stateClassRow = statusClass(status);
+        const dotClass =
           status === "keep"
             ? "keep"
-            : status === "always"
-            ? "always"
-            : status === "missing" || status === "error"
-            ? status
-            : "purge";
-        const dotClass = status === "keep" ? "keep" : status === "purge" || status === "always" ? "purge" : "dim";
+            : status === "purge" || status === "always"
+            ? "purge"
+            : "dim";
         const popIndex = state.popRows.push(row) - 1;
         const label = `<span class="label" data-pop="${popIndex}">${esc(row.label)}</span>`;
         const isItem = row.kind === "project" || row.kind === "media_folder";
@@ -538,9 +761,10 @@
             <span class="box" aria-hidden="true"></span>
             <span class="dot ${dotClass}" aria-hidden="true">●</span>
             <span class="name">${label}${remove}</span>
-            <span class="bar" aria-hidden="true">${barHtml(row.bytes, maxBytes, keepClass)}</span>
-            <span class="size">${esc(fmtBytes(row.bytes))}</span>
+            <span class="bar" aria-hidden="true">${barHtml(shownBytes(row), maxBytes, keepClass)}</span>
+            <span class="size"${sizeTitleAttr(row)}>${esc(fmtBytes(shownBytes(row)))}</span>
             <span class="num">${fmtInt(row.media_count)}</span>
+            ${whenCell(row.updated)}
             <span class="state ${stateClassRow}">${esc(stateTextRow)}</span>
           </div>`;
         } else if (row.kind === "orphans" || status === "always") {
@@ -548,9 +772,10 @@
             <span class="box" aria-hidden="true"></span>
             <span class="dot ${dotClass}" aria-hidden="true">●</span>
             <span class="name">${label}</span>
-            <span class="bar" aria-hidden="true">${barHtml(row.bytes, maxBytes, "purge")}</span>
-            <span class="size">${esc(fmtBytes(row.bytes))}</span>
+            <span class="bar" aria-hidden="true">${barHtml(shownBytes(row), maxBytes, "purge")}</span>
+            <span class="size"${sizeTitleAttr(row)}>${esc(fmtBytes(shownBytes(row)))}</span>
             <span class="num">${fmtInt(row.media_count)}</span>
+            ${whenCell(row.updated)}
             <span class="state always">siempre</span>
           </div>`;
         } else {
@@ -558,9 +783,10 @@
             <span class="box" aria-hidden="true"></span>
             <span class="dot ${dotClass}" aria-hidden="true">●</span>
             <span class="name">${label}</span>
-            <span class="bar" aria-hidden="true">${barHtml(row.bytes, maxBytes, "purge")}</span>
-            <span class="size">${esc(fmtBytes(row.bytes))}</span>
+            <span class="bar" aria-hidden="true">${barHtml(shownBytes(row), maxBytes, "purge")}</span>
+            <span class="size"${sizeTitleAttr(row)}>${esc(fmtBytes(shownBytes(row)))}</span>
             <span class="num">${fmtInt(row.media_count)}</span>
+            ${whenCell(row.updated)}
             <span class="state ${stateClassRow}">${esc(stateTextRow)}</span>
           </div>`;
         }
@@ -574,7 +800,7 @@
     });
 
     const projectCount = rows.filter((r) => r.kind === "project").length;
-    const groupCount = groups.filter((g) => g !== "Especiales").length;
+    const groupCount = sortedGroups.filter((g) => g.name !== "Especiales").length;
     const keepCount = state.checkableRows.filter((r) => r.keep).length;
     metaEl.textContent = `${fmtInt(projectCount)} proyectos · ${fmtInt(groupCount)} grupos · ${fmtInt(keepCount)} conservados`;
   }
@@ -582,46 +808,55 @@
   function renderStack() {
     const plan = state.view && state.view.plan;
     const rows = (plan && plan.rows) || [];
-    const withBytes = rows
-      .map((row, index) => ({ row, index }))
-      .filter(({ row }) => (Number(row.bytes) || 0) > 0);
+    const blocks = [];
+    rows.forEach((row, index) => {
+      for (const block of rowBlocks(row)) {
+        blocks.push({ row, index, bytes: block.bytes, keep: block.keep });
+      }
+    });
 
     const stackEl = $("stack");
     const zoomEl = $("zoom");
-    if (!withBytes.length) {
+    if (!blocks.length) {
       stackEl.innerHTML = "";
       zoomEl.innerHTML = "";
       stackEl.setAttribute("aria-label", "Barra proporcional de la caché: sin datos");
       return;
     }
 
-    const ordered = [...withBytes].sort((a, b) => {
-      const ka = a.row.keep ? 0 : 1;
-      const kb = b.row.keep ? 0 : 1;
+    const ordered = [...blocks].sort((a, b) => {
+      const ka = a.keep ? 0 : 1;
+      const kb = b.keep ? 0 : 1;
       return ka - kb;
     });
     stackEl.innerHTML = ordered
-      .map(({ row, index }) => {
-        const cls = rowColorClass(row, index);
-        const keep = row.keep && row.status !== "missing" && row.status !== "error";
-        return `<i class="seg ${cls}${keep ? "" : " purge"}" title="${esc(row.label)} · ${esc(fmtBytes(row.bytes))}" style="flex:${Number(row.bytes) || 1} 0 0"></i>`;
+      .map(({ row, index, bytes, keep }) => {
+        const cls = blockColorClass(keep, index);
+        return `<i class="seg ${cls}${keep ? "" : " purge"}" title="${esc(row.label)} · ${esc(fmtBytes(bytes))}" style="flex:${Number(bytes) || 1} 0 0"></i>`;
       })
       .join("");
 
-    const purgeRows = withBytes.filter(
-      ({ row }) => !(row.keep && row.status !== "missing" && row.status !== "error")
-    );
-    zoomEl.innerHTML = purgeRows
-      .map(({ row, index }) => {
-        const cls = rowColorClass(row, index);
-        return `<i class="seg ${cls}" title="${esc(row.label)} · ${esc(fmtBytes(row.bytes))}" style="flex:${Number(row.bytes) || 1} 0 0"></i>`;
+    const purgeBlocks = blocks.filter((block) => !block.keep);
+    zoomEl.innerHTML = purgeBlocks
+      .map(({ row, index, bytes }) => {
+        const cls = blockColorClass(false, index);
+        return `<i class="seg ${cls}" title="${esc(row.label)} · ${esc(fmtBytes(bytes))}" style="flex:${Number(bytes) || 1} 0 0"></i>`;
       })
       .join("");
+  }
+
+  function planBlockers() {
+    const plan = state.view && state.view.plan;
+    const blockers = plan && plan.blockers;
+    return Array.isArray(blockers)
+      ? blockers.map((item) => String(item ?? "")).filter(Boolean)
+      : [];
   }
 
   function updateControls() {
     const analyzed = Boolean(state.service && state.service.analyzed);
     const appsOpen = state.apps.length > 0;
+    const blockers = planBlockers();
     const simBtn = $("simBtn");
     const purgeBtn = $("purgeBtn");
     const addProject = $("addProjectBtn");
@@ -635,7 +870,8 @@
       state.simulated &&
       Boolean(state.fingerprint) &&
       !state.busy &&
-      !appsOpen;
+      !appsOpen &&
+      blockers.length === 0;
     purgeBtn.disabled = !canPurge;
     const plan = state.view && state.view.plan;
     const purgeBytes = plan ? plan.purge_bytes || 0 : 0;
@@ -644,7 +880,9 @@
       purgeBtn.title = "Pulsa otra vez para confirmar la purga";
     } else {
       purgeBtn.innerHTML = "✖ Purgar <kbd>p</kbd>";
-      purgeBtn.title = appsOpen
+      purgeBtn.title = blockers.length
+        ? blockers.join(" ")
+        : appsOpen
         ? `Cierra ${state.apps.join(", ")} antes de purgar`
         : state.simulated
         ? "Purga los ficheros simulados"
@@ -652,7 +890,12 @@
     }
 
     const hint = $("sumHint");
-    if (appsOpen) {
+    hint.title = "";
+    hint.classList.toggle("alert", blockers.length > 0);
+    if (blockers.length) {
+      hint.innerHTML = blockers.map((item) => esc(item)).join(" · ");
+      hint.title = blockers.join(" ");
+    } else if (appsOpen) {
       hint.textContent = `Abierto: ${state.apps.join(", ")} — no se puede purgar`;
     } else if (state.confirmArmed) {
       hint.textContent = "Pulsa otra vez para confirmar la purga (5 s)";
@@ -707,25 +950,49 @@
     updateControls();
   }
 
+  function shortAppName(app) {
+    return app.replace(/^Adobe /, "").replace(/\.exe$/i, "").replace(/^Premiere Pro$/, "Premiere");
+  }
+
+  function setLamp(id, on, text, title) {
+    const lamp = $(id);
+    lamp.classList.toggle("on", on);
+    lamp.title = title;
+    // Sin cambios no se reescribe: el lector de pantalla lo volvería a anunciar.
+    if (lamp.textContent !== text) lamp.textContent = text;
+  }
+
+  function renderLamps() {
+    const open = state.apps.length > 0;
+    const writing = open && state.writing;
+    const names = state.apps.map(shortAppName).join(" + ");
+    setLamp(
+      "appsLamp",
+      open,
+      open ? `${names} abierto` : "Premiere cerrado",
+      open ? `Cierra ${names} para purgar o usar las fotos` : "Se puede purgar y usar las fotos"
+    );
+    setLamp(
+      "writingLamp",
+      writing,
+      writing ? "escribiendo caché" : "sin escribir caché",
+      "Se enciende si cambia algún fichero de la caché con Premiere o Media Encoder abiertos"
+    );
+  }
+
   function renderStatus() {
-    const appsEl = $("appsStatus");
-    if (state.apps.length) {
-      appsEl.textContent = `Abierto: ${state.apps.join(", ")} — no se puede purgar`;
-      appsEl.className = "blocked";
-    } else {
-      appsEl.textContent = "Premiere Pro cerrado ✓";
-      appsEl.className = "ok";
-    }
+    renderLamps();
     const lastEl = $("lastPurge");
     const last =
       (state.service && state.service.last_purge) ||
       (state.history && state.history.length ? state.history[0] : null);
     if (last && last.fecha) {
       const dateText = String(last.fecha).replace("T", " ").slice(0, 19);
-      lastEl.textContent = `última purga: ${dateText} · ${fmtBytes(last.bytes || 0)}`;
+      lastEl.textContent = `última purga: ${dateText} · ${fmtBytes(last.bytes || 0)}${last.cancelada ? " · parcial" : ""}`;
     } else {
       lastEl.textContent = "última purga: nunca";
     }
+    lastEl.title = lastEl.textContent;
   }
 
   function trimZeros(text) {
@@ -870,16 +1137,14 @@
     const rows = (plan && plan.rows) || [];
     const items = [];
     rows.forEach((row, index) => {
-      const bytes = Number(row.bytes) || 0;
-      if (bytes <= 0) return;
-      const keep =
-        Boolean(row.keep) && row.status !== "missing" && row.status !== "error";
-      items.push({
-        name: row.label || row.key || row.kind,
-        bytes,
-        keep,
-        cls: rowColorClass(row, index),
-      });
+      for (const block of rowBlocks(row)) {
+        items.push({
+          name: row.label || row.key || row.kind,
+          bytes: block.bytes,
+          keep: block.keep,
+          cls: blockColorClass(block.keep, index),
+        });
+      }
     });
     const W = el.clientWidth;
     const H = el.clientHeight;
@@ -914,11 +1179,16 @@
   function renderAll() {
     renderPanel1();
     renderOptions();
+    renderSortHeaders();
     renderRows();
     renderSummary();
     renderStatus();
     renderHist();
     renderTreemap();
+    if (photos) {
+      photos.renderControls();
+      if (photos.isOpen()) photos.render();
+    }
   }
 
   /* ───────────── Datos y acciones ───────────── */
@@ -939,17 +1209,23 @@
       await requestCancel();
       return;
     }
+    if (state.pendingStart) return;
     if (!state.service || !state.service.cache_dir) {
       reportError("Elige la carpeta de caché.", 1);
       return;
     }
-    const res = await call(
-      () => window.pywebview.api.analyze(),
-      1,
-      "analyze"
-    );
+    state.pendingStart = true;
+    let res = null;
+    try {
+      res = await call(
+        () => window.pywebview.api.analyze(),
+        1,
+        "analyze"
+      );
+    } finally {
+      state.pendingStart = false;
+    }
     if (res && res.started) {
-      state.busy = true;
       state.progress = null;
       if (!auto) addLog("info", "análisis iniciado");
       renderPanel1();
@@ -959,7 +1235,7 @@
   }
 
   async function requestCancel() {
-    const res = await call(() => window.pywebview.api.cancel(), 1, "cancel");
+    const res = await call(() => window.pywebview.api.cancel(), 1);
     if (res) addLog("info", "cancelación solicitada");
   }
 
@@ -972,6 +1248,7 @@
     state.simulated = false;
     state.fingerprint = null;
     disarmConfirm();
+    if (photos) photos.invalidateDiff();
     showPanelError(1, "");
     showPanelError(5, "");
     if (Array.isArray(view.warnings)) {
@@ -995,11 +1272,17 @@
     const files = result.deleted_files || 0;
     const mcdb = result.deleted_mcdb || 0;
     addLog(
-      "ok",
-      `purga completada: ${fmtInt(files)} ficheros · ${fmtInt(mcdb)} fichas · ${fmtBytes(result.deleted_bytes || 0)}${result.recycled ? " (a la papelera)" : ""}`
+      result.cancelled ? "warn" : "ok",
+      `${result.cancelled ? "purga parcial, cancelada a medias" : "purga completada"}: ${fmtInt(files)} ficheros · ${fmtInt(mcdb)} fichas · ${fmtBytes(result.deleted_bytes || 0)}${result.recycled ? " (a la papelera)" : ""}`
     );
     if (Array.isArray(result.skipped) && result.skipped.length) {
       addLog("warn", `${fmtInt(result.skipped.length)} elementos omitidos`);
+    }
+    if (result.warning) {
+      addLog("warn", String(result.warning));
+    }
+    if (result.cancelled) {
+      addLog("warn", "para purgar el resto, simula y purga otra vez");
     }
     state.simulated = false;
     state.fingerprint = null;
@@ -1017,7 +1300,10 @@
       2,
       "keep"
     );
-    if (!res) return;
+    if (!res) {
+      dropSimulation();
+      return;
+    }
     state.view = res;
     if (res.state) state.service = res.state;
     if (Array.isArray(res.warnings)) {
@@ -1026,6 +1312,7 @@
     state.simulated = false;
     state.fingerprint = null;
     disarmConfirm();
+    if (photos) photos.invalidateDiff();
     showPanelError(2, "");
     renderAll();
   }
@@ -1054,17 +1341,39 @@
     renderRows();
   }
 
+  function invalidateSimulation() {
+    state.simulated = false;
+    state.fingerprint = null;
+    disarmConfirm();
+  }
+
+  /** Tras un error el servicio puede haber anulado la huella: «Purgar» se apaga. */
+  function dropSimulation() {
+    invalidateSimulation();
+    renderSummary();
+  }
+
   async function requestRemoveProject(path) {
-    if (state.busy) return;
-    const res = await call(
-      () => window.pywebview.api.remove_project(path),
-      2,
-      "projects"
-    );
-    if (!res || res.cancelled) return;
+    if (state.busy || state.pendingStart) return;
+    state.pendingStart = true;
+    let res = null;
+    try {
+      res = await call(
+        () => window.pywebview.api.remove_project(path),
+        2,
+        "projects"
+      );
+    } finally {
+      state.pendingStart = false;
+    }
+    if (!res) {
+      dropSimulation();
+      return;
+    }
+    if (res.cancelled) return;
     if (res.started) {
-      state.busy = true;
       state.progress = null;
+      invalidateSimulation();
       addLog("info", `proyecto quitado: ${path}`);
       renderPanel1();
       renderSummary();
@@ -1073,16 +1382,26 @@
   }
 
   async function requestAddProject() {
-    if (state.busy) return;
-    const res = await call(
-      () => window.pywebview.api.add_project(),
-      2,
-      "projects"
-    );
-    if (!res || res.cancelled) return;
+    if (state.busy || state.pendingStart) return;
+    state.pendingStart = true;
+    let res = null;
+    try {
+      res = await call(
+        () => window.pywebview.api.add_project(),
+        2,
+        "projects"
+      );
+    } finally {
+      state.pendingStart = false;
+    }
+    if (!res) {
+      dropSimulation();
+      return;
+    }
+    if (res.cancelled) return;
     if (res.started) {
-      state.busy = true;
       state.progress = null;
+      invalidateSimulation();
       addLog("info", "proyecto añadido; actualizando…");
       renderPanel1();
       renderSummary();
@@ -1091,16 +1410,26 @@
   }
 
   async function requestAddProjectFolder() {
-    if (state.busy) return;
-    const res = await call(
-      () => window.pywebview.api.add_project_folder(),
-      2,
-      "projects"
-    );
-    if (!res || res.cancelled) return;
+    if (state.busy || state.pendingStart) return;
+    state.pendingStart = true;
+    let res = null;
+    try {
+      res = await call(
+        () => window.pywebview.api.add_project_folder(),
+        2,
+        "projects"
+      );
+    } finally {
+      state.pendingStart = false;
+    }
+    if (!res) {
+      dropSimulation();
+      return;
+    }
+    if (res.cancelled) return;
     if (res.started) {
-      state.busy = true;
       state.progress = null;
+      invalidateSimulation();
       addLog("info", "carpeta de proyectos añadida; actualizando…");
       renderPanel1();
       renderSummary();
@@ -1114,6 +1443,7 @@
       reportError("Analiza la caché antes de simular.", 5);
       return;
     }
+    dropSimulation();
     const res = await call(
       () => window.pywebview.api.simulate(),
       5,
@@ -1145,14 +1475,15 @@
 
   function disarmConfirm() {
     state.confirmArmed = false;
+    state.confirmArmedAt = 0;
     if (state.confirmTimer) {
       clearTimeout(state.confirmTimer);
       state.confirmTimer = null;
     }
   }
 
-  async function requestPurge() {
-    if (state.busy) return;
+  async function requestPurge(ev) {
+    if (state.busy || state.pendingStart) return;
     if (state.apps.length > 0) {
       reportError(
         `Cierra ${state.apps.join(", ")} antes de purgar.`,
@@ -1161,11 +1492,17 @@
       return;
     }
     if (!state.simulated || !state.fingerprint) return;
+    if (planBlockers().length) return;
+    if (!allowTwoStepPress(ev, state.confirmArmed ? state.confirmArmedAt : 0)) {
+      return;
+    }
     if (!state.confirmArmed) {
       state.confirmArmed = true;
+      state.confirmArmedAt = Date.now();
       if (state.confirmTimer) clearTimeout(state.confirmTimer);
       state.confirmTimer = setTimeout(() => {
         state.confirmArmed = false;
+        state.confirmArmedAt = 0;
         state.confirmTimer = null;
         updateControls();
       }, 5000);
@@ -1174,14 +1511,19 @@
     }
     const fingerprint = state.fingerprint;
     disarmConfirm();
-    const res = await call(
-      () => window.pywebview.api.purge(fingerprint),
-      5,
-      "purge"
-    );
+    state.pendingStart = true;
+    let res = null;
+    try {
+      res = await call(
+        () => window.pywebview.api.purge(fingerprint),
+        5,
+        "purge"
+      );
+    } finally {
+      state.pendingStart = false;
+    }
     if (!res) return;
     if (res.started) {
-      state.busy = true;
       state.progress = null;
       state.simulated = false;
       state.fingerprint = null;
@@ -1209,8 +1551,14 @@
       5,
       "options"
     );
-    if (!res) return;
+    if (!res) {
+      dropSimulation();
+      renderOptions();
+      return;
+    }
     state.service = res;
+    // Los motivos eran de las opciones de antes; la próxima simulación los rehace.
+    if (state.view && state.view.plan) state.view.plan.blockers = [];
     state.simulated = false;
     state.fingerprint = null;
     disarmConfirm();
@@ -1227,10 +1575,12 @@
     state.simulated = false;
     state.fingerprint = null;
     disarmConfirm();
+    if (photos) photos.invalidateDiff();
     if (newState && newState.cache_dir !== undefined) {
       state.service = newState;
     }
     const data = await refreshState();
+    if (photos) photos.loadOverview();
     const shown =
       (data && data.state && data.state.cache_dir) ||
       (newState && newState.cache_dir) ||
@@ -1258,13 +1608,17 @@
       1,
       "cache"
     );
-    if (!res) return;
+    if (!res) {
+      renderPanel1();
+      return;
+    }
     await afterCacheChanged(res);
   }
 
   async function pollApps() {
-    if (state.busy) return;
+    if (state.pollingApps) return;
     if (!window.pywebview || !window.pywebview.api) return;
+    state.pollingApps = true;
     try {
       const res = await window.pywebview.api.adobe_apps();
       if (res && res.error) {
@@ -1275,15 +1629,19 @@
         return;
       }
       if (res && Array.isArray(res.apps)) {
-        state.lastAppsError = "";
+        const warning = res.writing_error || "";
+        if (warning && warning !== state.lastAppsError) addLog("warn", warning);
+        state.lastAppsError = warning;
+        state.writing = Boolean(res.writing);
         const changed =
           res.apps.length !== state.apps.length ||
           res.apps.some((app, i) => app !== state.apps[i]);
         state.apps = res.apps;
         if (changed) {
-          renderStatus();
           updateControls();
+          if (photos) photos.renderControls();
         }
+        renderLamps();
       }
     } catch (err) {
       const message = err && err.message ? err.message : String(err);
@@ -1291,6 +1649,8 @@
         addLog("warn", message);
         state.lastAppsError = message;
       }
+    } finally {
+      state.pollingApps = false;
     }
   }
 
@@ -1325,6 +1685,10 @@
       ev.preventDefault();
       return;
     }
+    if (photos && photos.isOpen()) {
+      photos.onKeyDown(ev);
+      return;
+    }
     if (ev.ctrlKey || ev.altKey || ev.metaKey) return;
     const target = ev.target;
     const tag = (target && target.tagName ? target.tagName : "").toLowerCase();
@@ -1334,6 +1698,8 @@
       target &&
       target.tagName === "BUTTON"
     ) {
+      // Mantener la tecla repetiría el clic y confirmaría lo recién armado.
+      if (ev.repeat) ev.preventDefault();
       return;
     }
     if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
@@ -1355,14 +1721,30 @@
       requestSimulate();
     } else if (key === "p") {
       ev.preventDefault();
-      requestPurge();
+      requestPurge(ev);
     } else if (key === "c") {
       ev.preventDefault();
       chooseCacheDir();
+    } else if (key === "f") {
+      ev.preventDefault();
+      if (photos) {
+        closePathPopover();
+        photos.open();
+      }
     }
   }
 
   function bindEvents() {
+    $("photosBtn").addEventListener("click", () => {
+      if (!photos) return;
+      closePathPopover();
+      photos.open();
+    });
+    $("cleanBtn").addEventListener("click", () => {
+      if (!photos) return;
+      closePathPopover();
+      photos.openClean();
+    });
     $("analyzeBtn").addEventListener("click", () => {
       if (state.busy) requestCancel();
       else requestAnalyze();
@@ -1377,6 +1759,16 @@
     $("purgeBtn").addEventListener("click", requestPurge);
     $("optRecycle").addEventListener("change", applyOptions);
     $("optAge").addEventListener("change", applyOptions);
+
+    const colhead = document.querySelector(".colhead");
+    if (colhead) {
+      colhead.addEventListener("click", (ev) => {
+        const button = ev.target.closest("button.sort");
+        if (!button) return;
+        cycleSort(button.dataset.sort);
+        if (ev.detail > 0) button.blur();
+      });
+    }
 
     $("list").addEventListener("click", async (ev) => {
       const removeBtn = ev.target.closest(".remove");
@@ -1420,7 +1812,7 @@
         if (!state.popEl || ev.target.closest(".pathpop")) return;
         if (ev.target.closest(".label[data-pop]") === state.popAnchor) return;
         closePathPopover();
-        state.swallowClick = true;
+        if (ev.button === 0) state.swallowClick = true;
         ev.preventDefault();
         ev.stopPropagation();
       },
@@ -1476,6 +1868,8 @@
         break;
       case "log":
         addLog(event.level || "info", event.text || "");
+        // La vista Fotos tapa el registro.
+        if (event.closing) showPanelError("Photos", event.text || "");
         break;
       case "error":
         reportError(event.message || "Error desconocido", errorPanelForAction());
@@ -1485,6 +1879,19 @@
         break;
       default:
         break;
+    }
+    if (
+      photos &&
+      [
+        "busy",
+        "progress",
+        "analysis",
+        "photos",
+        "error",
+        "cancelled",
+      ].includes(event.type)
+    ) {
+      photos.onEvent(event);
     }
   }
 
@@ -1497,12 +1904,14 @@
     bindEvents();
     addLog("info", "conectado con el servicio de Expurgo");
     const data = await refreshState();
+    if (photos) photos.loadOverview();
     const hasCache = Boolean(data && data.state && data.state.cache_dir);
     if (hasCache) {
       await requestAnalyze(true);
     } else {
       addLog("warn", "no hay carpeta de caché elegida");
     }
+    pollApps();
     setInterval(pollApps, 5000);
   }
 

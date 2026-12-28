@@ -1,8 +1,11 @@
 """Funciones de ayuda para construir cachés sintéticas en las pruebas."""
 
 import os
+import subprocess
 import time
 import xml.etree.ElementTree as ET
+
+import pytest
 
 
 def make_mcdb(root: str, name: str, original: str, items: list[str]) -> str:
@@ -38,3 +41,14 @@ def make_file(path: str, size: int, age_days: float = 0) -> str:
     mtime = time.time() - age_days * 86400
     os.utime(path, (mtime, mtime))
     return path
+
+
+def make_junction(link, target) -> None:
+    """Crea una junction de Windows o salta la prueba si no se puede."""
+    result = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0 or not os.path.isjunction(str(link)):
+        pytest.skip("No se pudo crear la junction")

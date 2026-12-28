@@ -17,6 +17,13 @@ PROJECT_DB_RE = re.compile(
 )
 
 _PROGRESS_EVERY = 500
+
+# Una escritura cuenta como «en curso» durante este tiempo desde el último cambio.
+WRITING_WINDOW_S = 15
+# Windows no actualiza la fecha del listado mientras el fichero sigue abierto: los
+# tocados hace menos de una hora se consultan uno a uno, del más nuevo al más viejo.
+_OPEN_FILE_MAX_AGE_S = 3600
+_OPEN_FILE_MAX_CHECKS = 500
 _WIN_PATH_TAG_RE = re.compile(r"^Item\.WinPath(\d+)$")
 
 
@@ -30,6 +37,13 @@ class AnalysisCancelled(Exception):
 
 def norm(path: str) -> str:
     """Normaliza una ruta para compararla: minúsculas y separadores canónicos."""
+    path = os.fspath(path)
+    if path.startswith("\\\\?\\"):
+        rest = path[4:]
+        if rest[:4].upper() == "UNC\\":
+            path = "\\\\" + rest[4:]
+        else:
+            path = rest
     return os.path.normcase(os.path.normpath(path))
 
 
@@ -46,6 +60,9 @@ class McdbEntry:
     mcdb_size: int
     original_path: str
     items: tuple[str, ...]
+    mcdb_mtime: float = 0.0
+    missing_folder: bool = False
+    external_file: bool = False
 
 
 @dataclass(frozen=True)
@@ -53,6 +70,7 @@ class ProjectDb:
     name: str
     paths: tuple[str, ...]
     size: int
+    mtime: float = 0.0
 
 
 @dataclass
@@ -122,7 +140,41 @@ def _child_text(node: ET.Element, tag: str) -> str:
     return child.text.strip()
 
 
-def _entry_from_tree(tree: ET.ElementTree, mcdb_path: str, mcdb_size: int, root: str) -> McdbEntry | None:
+def _folder_is_unavailable(
+    item_path: str,
+    root: str,
+    available_folders: dict[str, bool],
+) -> bool:
+    """Indica si el ítem cae bajo una subcarpeta gestionada ausente o enlazada."""
+    root_prefix = norm(root).rstrip(os.sep) + os.sep
+    item_norm = norm(item_path)
+    if not item_norm.startswith(root_prefix):
+        return False
+    relative = item_norm[len(root_prefix):]
+    first = relative.split(os.sep, 1)[0]
+    return not available_folders.get(first, True)
+
+
+def _file_outside_root_exists(item_path: str, root: str) -> bool:
+    """Indica si el ítem apunta fuera de la raíz a un fichero que existe."""
+    if not os.path.isabs(item_path):
+        return False
+    root_norm = norm(root)
+    root_prefix = root_norm.rstrip(os.sep) + os.sep
+    item_norm = norm(item_path)
+    if item_norm == root_norm or item_norm.startswith(root_prefix):
+        return False
+    return os.path.isfile(item_path)
+
+
+def _entry_from_tree(
+    tree: ET.ElementTree,
+    mcdb_path: str,
+    mcdb_size: int,
+    mcdb_mtime: float,
+    root: str,
+    available_folders: dict[str, bool],
+) -> McdbEntry | None:
     database_entry = None
     for candidate in tree.getroot().iter("MediaAcceleratorDatabaseEntry"):
         if "ObjectID" in candidate.attrib:
@@ -143,17 +195,30 @@ def _entry_from_tree(tree: ET.ElementTree, mcdb_path: str, mcdb_size: int, root:
     indexed_items.sort(key=lambda pair: pair[0])
 
     items: list[str] = []
+    missing_folder = False
+    external_file = False
     for index, text in indexed_items:
         if not text:
             text = _child_text(database_entry, f"Item.Path{index}")
         if text:
-            items.append(norm(relocate(text, root)))
+            relocated = relocate(text, root)
+            items.append(norm(relocated))
+            if _folder_is_unavailable(relocated, root, available_folders):
+                missing_folder = True
+            if _file_outside_root_exists(text, root):
+                external_file = True
+    if not items:
+        # No dice qué ficheros describe: no se puede decidir sobre ella.
+        return None
 
     return McdbEntry(
         mcdb_path=mcdb_path,
         mcdb_size=mcdb_size,
         original_path=original,
         items=tuple(items),
+        mcdb_mtime=mcdb_mtime,
+        missing_folder=missing_folder,
+        external_file=external_file,
     )
 
 
@@ -184,10 +249,11 @@ def _scan_files(
                 key = (match.group("name").lower(), match.group("guid").lower())
                 group = groups.setdefault(
                     key,
-                    {"name": match.group("name"), "paths": [], "size": 0},
+                    {"name": match.group("name"), "paths": [], "size": 0, "mtime": 0.0},
                 )
                 group["paths"].append(path)
                 group["size"] += stat.st_size
+                group["mtime"] = max(group["mtime"], stat.st_mtime)
             elif not name.lower().endswith(".mcdb"):
                 files[norm(path)] = CacheFile(path=path, size=stat.st_size, mtime=stat.st_mtime)
         if done % _PROGRESS_EVERY == 0:
@@ -202,6 +268,7 @@ def _scan_files(
             name=group["name"],
             paths=tuple(sorted(group["paths"])),
             size=group["size"],
+            mtime=group["mtime"],
         )
         for _, group in sorted(groups.items())
     ]
@@ -222,6 +289,15 @@ def _scan_mcdb(
                     mcdb_paths.append(entry.path)
     mcdb_paths.sort()
 
+    available_folders: dict[str, bool] = {}
+    for folder in FILE_SUBFOLDERS:
+        folder_path = os.path.join(root, folder)
+        available_folders[folder.lower()] = (
+            os.path.isdir(folder_path)
+            and not os.path.islink(folder_path)
+            and not os.path.isjunction(folder_path)
+        )
+
     mcdb_entries: list[McdbEntry] = []
     unreadable: list[str] = []
     total = len(mcdb_paths)
@@ -238,7 +314,10 @@ def _scan_mcdb(
             except ET.ParseError:
                 unreadable.append(path)
             else:
-                entry = _entry_from_tree(tree, path, stat.st_size, root)
+                entry = _entry_from_tree(
+                    tree, path, stat.st_size, stat.st_mtime, root,
+                    available_folders,
+                )
                 if entry is None:
                     unreadable.append(path)
                 else:
@@ -250,6 +329,49 @@ def _scan_mcdb(
         _report(progress, "fichas", total, total)
     _check_cancel(cancel)
     return mcdb_entries, unreadable
+
+
+def _recent_files(folder: str, since: float) -> list[tuple[float, str]]:
+    """Ficheros de medios de `folder` y sus subcarpetas con fecha posterior a `since`."""
+    recent: list[tuple[float, str]] = []
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        recent.extend(_recent_files(entry.path, since))
+                    elif not PROJECT_DB_RE.match(entry.name):
+                        mtime = entry.stat(follow_symlinks=False).st_mtime
+                        if mtime >= since:
+                            recent.append((mtime, entry.path))
+                except FileNotFoundError:
+                    continue
+    except FileNotFoundError:
+        return []
+    return recent
+
+
+def is_being_written(root: str, now: float) -> bool:
+    """Indica si algún fichero de medios de la caché ha cambiado hace un momento.
+
+    Las bases de proyecto (`.prmdc2`) no cuentan: no son caché de medios.
+    """
+    def just_changed(mtime: float) -> bool:
+        return abs(now - mtime) <= WRITING_WINDOW_S
+
+    recent: list[tuple[float, str]] = []
+    for name in (SUBFOLDER_DB,) + FILE_SUBFOLDERS:
+        recent.extend(_recent_files(os.path.join(root, name), now - _OPEN_FILE_MAX_AGE_S))
+    if any(just_changed(mtime) for mtime, _ in recent):
+        return True
+    recent.sort(reverse=True)
+    for _, path in recent[:_OPEN_FILE_MAX_CHECKS]:
+        try:
+            if just_changed(os.stat(path).st_mtime):
+                return True
+        except FileNotFoundError:
+            continue
+    return False
 
 
 def scan_cache(

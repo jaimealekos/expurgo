@@ -13,12 +13,16 @@ from typing import Any, Callable, Protocol
 
 import webview
 
+import expurgo
 from expurgo import config, servicio
 from expurgo.cache import AnalysisCancelled, CacheFolderError
 from expurgo.config import ConfigError
 from expurgo.servicio import Expurgo, ServiceError
 
 BUSY_MESSAGE = "Ya hay una tarea en curso."
+CLOSING_MESSAGE = (
+    "Hay una tarea en curso: se cancela y la ventana se cerrará al terminar."
+)
 DARK_TITLEBAR_ATTRIBUTE = 20
 WINDOW_TITLE = "Expurgo"
 WINDOW_SIZE = (1280, 800)
@@ -50,7 +54,9 @@ class Api:
         self._dialogs = dialogs
         self._task_lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._running = False
         self._cancel_event: threading.Event | None = None
+        self._closing = False
 
     # ──────────────────── eventos y errores ────────────────────
 
@@ -96,42 +102,81 @@ class Api:
         work: Callable[[Callable[[str, int, int], None], threading.Event], Any],
         on_result: Callable[[Any], None],
     ) -> dict:
+        # Nunca se emite con el cerrojo cogido: emitir espera al hilo de la
+        # ventana, que puede estar en `begin_close` esperando este cerrojo.
         with self._task_lock:
-            if self._thread is not None and self._thread.is_alive():
-                self._emit({"type": "log", "level": "error", "text": BUSY_MESSAGE})
-                return {"error": BUSY_MESSAGE}
-            cancel = threading.Event()
-            self._cancel_event = cancel
-
-            def progress(phase: str, done: int, total: int) -> None:
-                self._emit(
-                    {
-                        "type": "progress",
-                        "phase": phase,
-                        "done": done,
-                        "total": total,
-                    }
-                )
-
-            def runner() -> None:
-                self._emit({"type": "busy", "value": True})
-                try:
-                    result = work(progress, cancel)
-                    on_result(result)
-                except AnalysisCancelled:
-                    self._emit({"type": "cancelled"})
-                except Exception as exc:  # se convierte en evento error
-                    message = self._describe_error(exc)
-                    self._emit({"type": "error", "message": message})
-                finally:
-                    with self._task_lock:
-                        self._thread = None
-                        self._cancel_event = None
-                        self._emit({"type": "busy", "value": False})
-
-            self._thread = threading.Thread(target=runner, daemon=True)
-            self._thread.start()
+            if self._closing:
+                return {"error": "La ventana se está cerrando."}
+            busy = self._running
+            if not busy:
+                self._launch(work, on_result)
+        if busy:
+            self._emit({"type": "log", "level": "error", "text": BUSY_MESSAGE})
+            return {"error": BUSY_MESSAGE}
         return {"started": True}
+
+    def _launch(
+        self,
+        work: Callable[[Callable[[str, int, int], None], threading.Event], Any],
+        on_result: Callable[[Any], None],
+    ) -> None:
+        """Arranca el hilo de la tarea; se llama con `_task_lock` cogido."""
+        cancel = threading.Event()
+        previous = self._thread
+
+        def progress(phase: str, done: int, total: int) -> None:
+            self._emit(
+                {"type": "progress", "phase": phase, "done": done, "total": total}
+            )
+
+        def runner() -> None:
+            if previous is not None:
+                # Su «busy false» tiene que llegar antes que este «busy true».
+                previous.join()
+            try:
+                self._emit({"type": "busy", "value": True})
+                on_result(work(progress, cancel))
+            except AnalysisCancelled:
+                self._emit({"type": "cancelled"})
+            except Exception as exc:  # se convierte en evento error
+                self._emit({"type": "error", "message": self._describe_error(exc)})
+            finally:
+                with self._task_lock:
+                    self._running = False
+                    self._cancel_event = None
+                self._emit({"type": "busy", "value": False})
+
+        self._cancel_event = cancel
+        self._running = True
+        self._thread = threading.Thread(target=runner, daemon=True)
+        self._thread.start()
+
+    def _continue_after_cancel(self, cancel: threading.Event) -> None:
+        """Cancelar detiene lo hecho hasta aquí, no el análisis que lo muestra.
+
+        Si la ventana se está cerrando, no se analiza.
+        """
+        with self._task_lock:
+            if self._closing:
+                raise AnalysisCancelled("La ventana se está cerrando.")
+            cancel.clear()
+
+    def begin_close(self) -> bool:
+        """Impide cerrar si hay tarea viva: pide cancelarla y rechaza tareas nuevas."""
+        with self._task_lock:
+            if not self._running:
+                return False
+            self._closing = True
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            return True
+
+    def wait_idle(self) -> None:
+        """Espera a que acabe la tarea en curso."""
+        with self._task_lock:
+            thread = self._thread
+        if thread is not None:
+            thread.join()
 
     # ──────────────────── métodos públicos ────────────────────
 
@@ -145,6 +190,14 @@ class Api:
             }
 
         return self._sync(call)
+
+    def about(self) -> dict:
+        return {
+            "version": expurgo.__version__,
+            "synopsis": expurgo.SINOPSIS_PROGRAMA,
+            "description": expurgo.DESARROLLO_PROGRAMA,
+            "repository": expurgo.REPOSITORY_URL,
+        }
 
     def choose_cache_dir(self) -> dict:
         def pick() -> dict:
@@ -242,6 +295,7 @@ class Api:
                 fingerprint, progress=progress, cancel=cancel
             )
             self._emit({"type": "purge", "result": result})
+            self._continue_after_cancel(cancel)
             return self._service.analyze(progress=progress, cancel=cancel)
 
         return self._start_task(
@@ -253,7 +307,124 @@ class Api:
         return self._sync(self._service.history)
 
     def adobe_apps(self) -> dict:
-        return self._sync(lambda: {"apps": self._service.adobe_apps()})
+        """Apps abiertas y si además se escribe caché; un fallo de lo segundo no oculta lo primero."""
+
+        def call() -> dict:
+            result = {"apps": self._service.adobe_apps(), "writing": False, "writing_error": ""}
+            if result["apps"]:
+                try:
+                    result["writing"] = self._service.cache_writing()
+                except ServiceError as exc:
+                    result["writing_error"] = str(exc)
+            return result
+
+        return self._sync(call)
+
+    # ──────────────────── fotos ────────────────────
+
+    def photo_overview(self) -> dict:
+        return self._sync(self._service.photos.overview)
+
+    def photo_detail(self, title: str) -> dict:
+        return self._sync(lambda: self._service.photos.detail(title))
+
+    def photo_choose_archive_dir(self) -> dict:
+        def pick() -> dict:
+            path = self._dialogs.pick_folder()
+            if not path:
+                return {"cancelled": True}
+            return self._service.photos.set_archive_dir(path)
+
+        return self._sync(pick)
+
+    def photo_set_archive_dir(self, path: str) -> dict:
+        return self._sync(lambda: self._service.photos.set_archive_dir(path))
+
+    def photo_set_dirt_limit(self, gigabytes: int) -> dict:
+        return self._sync(
+            lambda: self._service.photos.set_dirt_limit(gigabytes)
+        )
+
+    def photo_set_reference(self, title: str) -> dict:
+        return self._sync(lambda: self._service.photos.set_reference(title))
+
+    def _photos_task(self, action: str, work: Callable) -> dict:
+        return self._start_task(
+            work,
+            lambda result: self._emit(
+                {"type": "photos", "action": action, "result": result}
+            ),
+        )
+
+    def photo_create(self, name: str, clean: bool, note: str) -> dict:
+        def work(progress: Callable[[str, int, int], None], cancel: threading.Event):
+            return self._service.photos.create(
+                name, clean, note, progress=progress, cancel=cancel
+            )
+
+        return self._photos_task("create", work)
+
+    def photo_update(self, title: str) -> dict:
+        def work(progress: Callable[[str, int, int], None], cancel: threading.Event):
+            return self._service.photos.update(
+                title, progress=progress, cancel=cancel
+            )
+
+        return self._photos_task("update", work)
+
+    def photo_delete(self, title: str) -> dict:
+        def work(progress: Callable[[str, int, int], None], cancel: threading.Event):
+            return self._service.photos.delete(title)
+
+        return self._photos_task("delete", work)
+
+    def photo_missing_media(self, title: str) -> dict:
+        def work(progress: Callable[[str, int, int], None], cancel: threading.Event):
+            return self._service.photos.missing_media(
+                title, progress=progress, cancel=cancel
+            )
+
+        return self._photos_task("missing_media", work)
+
+    def photo_compare(self, title: str, mode: str, groups: list | None) -> dict:
+        def work(progress: Callable[[str, int, int], None], cancel: threading.Event):
+            return self._service.photos.compare(
+                title, mode, groups, progress=progress, cancel=cancel
+            )
+
+        return self._photos_task("compare", work)
+
+    def _restore_after_task(self, action: str, run: Callable) -> dict:
+        def work(progress: Callable[[str, int, int], None], cancel: threading.Event):
+            result = run(progress, cancel)
+            self._emit({"type": "photos", "action": action, "result": result})
+            self._continue_after_cancel(cancel)
+            return self._service.analyze(progress=progress, cancel=cancel)
+
+        return self._start_task(
+            work,
+            lambda view: self._emit({"type": "analysis", "view": view}),
+        )
+
+    def photo_restore(self, fingerprint: str) -> dict:
+        def run(progress, cancel):
+            return self._service.photos.restore(
+                fingerprint, progress=progress, cancel=cancel
+            )
+
+        return self._restore_after_task("restore", run)
+
+    def photo_undo(self, title: str, created: str) -> dict:
+        def run(progress, cancel):
+            return self._service.photos.undo(title, created)
+
+        return self._restore_after_task("undo", run)
+
+    def photo_discard_undo(self, title: str, created: str) -> dict:
+        def work(progress: Callable[[str, int, int], None], cancel: threading.Event):
+            return self._service.photos.discard_undo(title, created)
+
+        return self._photos_task("discard_undo", work)
 
 
 def _first_selected(result: Any) -> str | None:
@@ -332,6 +503,43 @@ def _set_dark_titlebar(window: Any, emit: Callable[[dict], None]) -> None:
 ICON_FILE = "expurgo.ico"
 
 
+class CloseCoordinator:
+    """Impide cerrar con una tarea en marcha, la cancela y avisa; cierra al acabar."""
+
+    def __init__(
+        self,
+        api: Api,
+        emit: Callable[[dict], None],
+        destroy: Callable[[], None],
+    ) -> None:
+        self._api = api
+        self._emit = emit
+        self._destroy = destroy
+        self._thread: threading.Thread | None = None
+
+    def on_closing(self) -> bool | None:
+        if not self._api.begin_close():
+            return None
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(target=self._finish, daemon=True)
+            self._thread.start()
+        return False
+
+    def _finish(self) -> None:
+        try:
+            self._emit(
+                {
+                    "type": "log",
+                    "level": "warn",
+                    "text": CLOSING_MESSAGE,
+                    "closing": True,
+                }
+            )
+        finally:
+            self._api.wait_idle()
+            self._destroy()
+
+
 def run() -> None:
     """Abre la ventana principal de Expurgo."""
     web_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
@@ -385,4 +593,6 @@ def run() -> None:
 
     # El identificador nativo solo existe cuando la ventana ya se ha mostrado.
     window.events.shown += lambda: _set_dark_titlebar(window, emit)
+    closer = CloseCoordinator(api, emit, window.destroy)
+    window.events.closing += closer.on_closing
     webview.start(icon=os.path.join(web_dir, ICON_FILE))

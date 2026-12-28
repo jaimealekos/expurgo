@@ -2,35 +2,49 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import os
 import threading
 import time
 from typing import Callable
 
-from expurgo import cache, config, deteccion, plan, proyectos, purga
+from expurgo import (
+    bloqueo,
+    cache,
+    config,
+    deteccion,
+    fotos,
+    plan,
+    proyectos,
+    purga,
+)
+from expurgo.errores import (
+    NotAnalyzed,
+    PurgeBlocked,
+    ServiceError,
+    SimulationRequired,
+)
+from expurgo.servicio_fotos import PhotoService
 
 NOT_ANALYZED_MESSAGE = "Analiza la caché primero."
 SIMULATION_REQUIRED_MESSAGE = "Simula la purga con la selección actual antes de purgar."
+PROJECTS_CHANGED_MESSAGE = (
+    "Algún proyecto ha cambiado desde la simulación. Simula otra vez."
+)
+SELECTION_CHANGED_MESSAGE = (
+    "Otra ventana u orden de Expurgo ha cambiado lo que se conserva. "
+    "Simula otra vez."
+)
+CACHE_CHANGED_MESSAGE = (
+    "La caché ha cambiado desde el análisis. Analiza otra vez."
+)
+CACHE_UNCHECKED_MESSAGE = (
+    "No se pudo comprobar el estado de la caché al analizar, así que no se "
+    "puede purgar con seguridad"
+)
 SAMPLE_LIMIT = 50
 MANUAL_SOURCE = "elegida a mano"
-
-
-class ServiceError(Exception):
-    """Error de uso del servicio de Expurgo."""
-
-
-class NotAnalyzed(ServiceError):
-    """Se intenta una operación que requiere un análisis previo."""
-
-
-class SimulationRequired(ServiceError):
-    """La purga no coincide con la última simulación."""
-
-
-class PurgeBlocked(ServiceError):
-    """Una aplicación de Adobe abierta impide purgar."""
-
 
 Progress = Callable[[str, int, int], None]
 
@@ -83,6 +97,9 @@ class Expurgo:
         self._warnings: list[str] = []
         self._plan: plan.Plan | None = None
         self._simulated: plan.Plan | None = None
+        self._snapshot: dict[str, fotos.LiveFile] | None = None
+        self._snapshot_error = ""
+        self.photos = PhotoService(self)
 
     def _selection(self) -> plan.Selection:
         return plan.Selection(
@@ -93,6 +110,51 @@ class Expurgo:
             unreferenced_min_age_days=self._cfg.unreferenced_min_age_days,
             now=time.time(),
         )
+
+    def _stored_config(self) -> config.Config:
+        """Lee lo guardado, que otra instancia puede haber cambiado.
+
+        La carpeta de caché es la de esta sesión: a ella se refiere el análisis.
+        """
+        stored = config.load_config(self._config_path)
+        stored.cache_dir = self._cfg.cache_dir
+        return stored
+
+    def _config_folder(self) -> str:
+        """Carpeta que se reserva para leer o cambiar la configuración.
+
+        No se reserva el fichero: resolver su nombre lo abriría y estorbaría a
+        otra instancia que lo esté reemplazando.
+        """
+        return os.path.dirname(os.path.abspath(self._config_path))
+
+    def _update_config(self, change: Callable[[config.Config], None]) -> None:
+        """Aplica el cambio sobre lo guardado y solo después lo da por bueno."""
+        with bloqueo.exclusive(self._config_folder()):
+            updated = self._stored_config()
+            change(updated)
+            config.save_config(updated, self._config_path)
+        self._cfg = updated
+
+    def _update_photo_config(self, change: Callable[[config.Config], None]) -> None:
+        """Guarda un ajuste de fotos, que no afecta al plan.
+
+        En la sesión solo entra ese ajuste: si otra instancia ha cambiado la
+        selección, la purga debe seguir viendo la diferencia y pararse.
+        """
+        session = copy.deepcopy(self._cfg)
+        change(session)
+        self._update_config(change)
+        self._cfg = session
+
+    def _change_config(self, change: Callable[[config.Config], None]) -> None:
+        """Cambia algo que afecta al plan.
+
+        La simulación se anula antes: si el guardado falla, no queda ninguna
+        huella con la que purgar.
+        """
+        self._simulated = None
+        self._update_config(change)
 
     def _adobe_apps(self) -> list[str]:
         try:
@@ -127,6 +189,13 @@ class Expurgo:
         inv = self._inventory
         assert inv is not None
         assert self._plan is not None
+        warnings = list(self._warnings)
+        dirt = None
+        if self._snapshot is not None:
+            try:
+                dirt = self.photos.dirt(self._snapshot)
+            except fotos.PhotoError as exc:
+                warnings.append(str(exc))
         return {
             "inventory": {
                 "mcdb": len(inv.entries),
@@ -136,7 +205,8 @@ class Expurgo:
                 "elapsed_s": inv.elapsed_s,
             },
             "plan": plan.plan_to_dict(self._plan),
-            "warnings": list(self._warnings),
+            "warnings": warnings,
+            "dirt": dirt,
             "apps": apps,
             "state": self._state(),
         }
@@ -151,6 +221,7 @@ class Expurgo:
         self._warnings = []
         self._plan = None
         self._simulated = None
+        self._snapshot = None
 
     def _list_projects(
         self,
@@ -206,9 +277,60 @@ class Expurgo:
 
     def _rebuild_plan(self) -> None:
         assert self._inventory is not None
-        self._plan = plan.build_plan(
+        rebuilt = plan.build_plan(
             self._inventory, self._projects, self._selection()
         )
+        database = deteccion.split_database(self._cfg.cache_dir)
+        if database:
+            rebuilt.blockers.append(
+                "Premiere guarda las fichas de esta caché en otra carpeta "
+                f"({database}): no se puede saber qué conservar. En Premiere, "
+                "Preferencias > Caché de medios, pon las dos en la misma carpeta."
+            )
+        if self._cfg.use_recycle_bin and not purga.recycle_bin_available(
+            self._cfg.cache_dir
+        ):
+            rebuilt.blockers.append(purga.no_recycle_bin_message(self._cfg.cache_dir))
+        self._plan = rebuilt
+
+    def _require_same_cache(self) -> None:
+        """Exige que la caché siga como cuando se analizó."""
+        if self._snapshot is None:
+            raise ServiceError(f"{CACHE_UNCHECKED_MESSAGE}: {self._snapshot_error}")
+        try:
+            live = fotos.walk_cache(self._cfg.cache_dir)
+        except fotos.PhotoError as exc:
+            raise ServiceError(str(exc)) from exc
+        if not self.photos._matches_snapshot_locked(live):
+            raise NotAnalyzed(CACHE_CHANGED_MESSAGE)
+
+    def _require_no_apps(self) -> None:
+        apps = self._adobe_apps()
+        if apps:
+            raise PurgeBlocked(
+                f"Cierra {', '.join(apps)} antes de purgar: usan la caché."
+            )
+
+    def _require_purge_allowed(self, fingerprint: str) -> None:
+        """Comprueba, justo antes de borrar, que la simulación sigue siendo cierta."""
+        self._require_analyzed()
+        stored = self._stored_config()
+        if stored != self._cfg:
+            self._cfg = stored
+            self._simulated = None
+            raise SimulationRequired(SELECTION_CHANGED_MESSAGE)
+        if self._simulated is None or fingerprint != self._simulated.fingerprint:
+            raise SimulationRequired(SIMULATION_REQUIRED_MESSAGE)
+        if self._simulated.blockers:
+            raise PurgeBlocked(" ".join(self._simulated.blockers))
+        self._require_no_apps()
+        listed, _warnings = self._list_projects(None, None)
+        if listed != self._projects:
+            self._simulated = None
+            raise SimulationRequired(PROJECTS_CHANGED_MESSAGE)
+        self._require_same_cache()
+        # Las comprobaciones pueden tardar: se mira otra vez antes de borrar.
+        self._require_no_apps()
 
     def state(self) -> dict:
         with self._lock:
@@ -234,9 +356,13 @@ class Expurgo:
                     "No parece una carpeta de caché de medios de Premiere: "
                     f"{path}"
                 )
-            self._cfg.cache_dir = path
-            config.save_config(self._cfg, self._config_path)
+
+            def change(cfg: config.Config) -> None:
+                cfg.cache_dir = os.path.abspath(path)
+
+            self._change_config(change)
             self._clear_analysis()
+            self.photos._clear_comparison()
             return self._state()
 
     def analyze(
@@ -245,14 +371,28 @@ class Expurgo:
         cancel: threading.Event | None = None,
     ) -> dict:
         with self._lock:
+            pending_message = self.photos.settle_pending()
             if not self._cfg.cache_dir:
                 raise ServiceError("Elige la carpeta de caché.")
+            self.photos._clear_comparison()
+            extra_warnings: list[str] = []
+            if pending_message:
+                extra_warnings.append(pending_message)
+            snapshot = None
+            snapshot_error = ""
+            try:
+                snapshot = fotos.walk_cache(self._cfg.cache_dir)
+            except fotos.PhotoError as exc:
+                snapshot_error = str(exc)
+                extra_warnings.append(snapshot_error)
             inventory = cache.scan_cache(self._cfg.cache_dir, progress, cancel)
             listed, warnings = self._list_projects(progress, cancel)
             apps = self._adobe_apps()
             self._inventory = inventory
             self._projects = listed
-            self._warnings = warnings
+            self._warnings = extra_warnings + warnings
+            self._snapshot = snapshot
+            self._snapshot_error = snapshot_error
             self._simulated = None
             self._rebuild_plan()
             return self._view(apps)
@@ -294,16 +434,30 @@ class Expurgo:
                         "Cada cambio de selección necesita 'keep' booleano."
                     )
             self._require_analyzed()
-            apps = self._adobe_apps()
+            listed = {cache.norm(project.path) for project in self._projects}
             for change in changes:
-                target = (
-                    self._cfg.keep_projects
-                    if change["kind"] == "project"
-                    else self._cfg.keep_media_prefixes
-                )
-                _set_member(target, change["key"], change["keep"])
-            config.save_config(self._cfg, self._config_path)
-            self._simulated = None
+                if (
+                    change["kind"] == "project"
+                    and change["keep"]
+                    and cache.norm(change["key"]) not in listed
+                ):
+                    raise ServiceError(
+                        f"El proyecto no está en la lista: {change['key']}. "
+                        "Añádelo y actualiza la lista antes de marcarlo."
+                    )
+            apps = self._adobe_apps()
+
+            def apply(cfg: config.Config) -> None:
+                for change in changes:
+                    target = (
+                        cfg.keep_projects
+                        if change["kind"] == "project"
+                        else cfg.keep_media_prefixes
+                    )
+                    _set_member(target, change["key"], change["keep"])
+
+            self._change_config(apply)
+            self.photos._clear_comparison()
             self._rebuild_plan()
             return self._view(apps)
 
@@ -311,24 +465,24 @@ class Expurgo:
         with self._lock:
             if not os.path.isfile(path) or not path.lower().endswith(".prproj"):
                 raise ServiceError(f"No es un proyecto .prproj existente: {path}")
-            _add_member(self._cfg.extra_projects, path)
-            config.save_config(self._cfg, self._config_path)
+            self._change_config(lambda cfg: _add_member(cfg.extra_projects, path))
 
     def add_project_folder(self, folder: str) -> None:
         with self._lock:
             if not os.path.isdir(folder):
                 raise ServiceError(f"No existe la carpeta de proyectos: {folder}")
-            _add_member(self._cfg.project_folders, folder)
-            config.save_config(self._cfg, self._config_path)
+            self._change_config(
+                lambda cfg: _add_member(cfg.project_folders, folder)
+            )
 
     def remove_project(self, path: str) -> None:
         with self._lock:
-            previous_keep = list(self._cfg.keep_projects)
-            _remove_member(self._cfg.extra_projects, path)
-            _remove_member(self._cfg.keep_projects, path)
-            config.save_config(self._cfg, self._config_path)
-            if self._cfg.keep_projects != previous_keep:
-                self._simulated = None
+
+            def change(cfg: config.Config) -> None:
+                _remove_member(cfg.extra_projects, path)
+                _remove_member(cfg.keep_projects, path)
+
+            self._change_config(change)
 
     def set_options(
         self,
@@ -345,22 +499,28 @@ class Expurgo:
                     raise ServiceError(
                         "unreferenced_min_age_days debe ser un entero ≥ 0"
                     )
-                self._cfg.unreferenced_min_age_days = unreferenced_min_age_days
-            if use_recycle_bin is not None:
-                self._cfg.use_recycle_bin = use_recycle_bin
-            config.save_config(self._cfg, self._config_path)
+
+            def change(cfg: config.Config) -> None:
+                if unreferenced_min_age_days is not None:
+                    cfg.unreferenced_min_age_days = unreferenced_min_age_days
+                if use_recycle_bin is not None:
+                    cfg.use_recycle_bin = use_recycle_bin
+
+            self._change_config(change)
             if self._inventory is not None:
-                self._simulated = None
                 self._rebuild_plan()
             return self._state()
 
     def simulate(self) -> dict:
         with self._lock:
             self._require_analyzed()
-            simulated = plan.build_plan(
-                self._inventory, self._projects, self._selection()
-            )
-            self._plan = simulated
+            self._simulated = None
+            self._require_same_cache()
+            self._cfg = self._stored_config()
+            # Un proyecto guardado después del análisis puede usar más medios.
+            self._projects, _warnings = self._list_projects(None, None)
+            self._rebuild_plan()
+            simulated = self._plan
             self._simulated = simulated
             result = plan.plan_to_dict(simulated)
             result["simulated"] = True
@@ -373,30 +533,39 @@ class Expurgo:
         progress: Progress | None = None,
         cancel: threading.Event | None = None,
     ) -> dict:
-        with self._lock:
-            self._require_analyzed()
-            if self._simulated is None or fingerprint != self._simulated.fingerprint:
-                raise SimulationRequired(SIMULATION_REQUIRED_MESSAGE)
-            apps = self._adobe_apps()
-            if apps:
+        # Con la configuración reservada, nadie marca nada mientras se borra.
+        with self._lock, bloqueo.exclusive(
+            self._cfg.cache_dir,
+            self.photos._archive_path_locked(),
+            self._config_folder(),
+        ):
+            pending_message = self.photos.settle_pending()
+            if self.photos._has_pending_locked():
                 raise PurgeBlocked(
-                    f"Cierra {', '.join(apps)} antes de purgar: usan la caché."
+                    self.photos._pending_blocked_message_locked()
                 )
+            if pending_message:
+                raise NotAnalyzed(f"{pending_message} Analiza otra vez.")
+            self._require_purge_allowed(fingerprint)
             report: Callable[[int, int], None] | None = None
             if progress is not None:
 
                 def report(done: int, total: int) -> None:
                     progress("purga", done, total)
 
-            result = purga.execute_plan(
-                self._simulated,
-                self._cfg.cache_dir,
-                self._cfg.use_recycle_bin,
-                self._log_path,
-                progress=report,
-                cancel=cancel,
-            )
-            self._clear_analysis()
+            self.photos._clear_comparison()
+            try:
+                result = purga.execute_plan(
+                    self._simulated,
+                    self._cfg.cache_dir,
+                    self._cfg.use_recycle_bin,
+                    self._log_path,
+                    progress=report,
+                    cancel=cancel,
+                )
+            finally:
+                # Aunque falle a medias, lo analizado ya no describe la caché.
+                self._clear_analysis()
             data = dataclasses.asdict(result)
             data["skipped"] = [list(item) for item in data["skipped"]]
             return data
@@ -405,6 +574,20 @@ class Expurgo:
         with self._lock:
             return purga.read_history(self._log_path)
 
+    # Estas dos consultas van sin cerrojo: no tocan el estado y la interfaz las
+    # repite también mientras hay una tarea en curso.
     def adobe_apps(self) -> list[str]:
-        with self._lock:
-            return self._adobe_apps()
+        return self._adobe_apps()
+
+    def cache_writing(self) -> bool:
+        """Indica si se están escribiendo ficheros en la caché en este momento."""
+        cache_dir = self._cfg.cache_dir
+        if not cache_dir:
+            return False
+        try:
+            return cache.is_being_written(cache_dir, time.time())
+        except OSError as exc:
+            raise ServiceError(
+                f"No se pudo comprobar si se está escribiendo en la caché: {exc}. "
+                "Comprueba que la carpeta de caché es accesible."
+            ) from exc

@@ -1,6 +1,5 @@
 # Módulo `servicio`
 
-Nivel: normal.
 Responsabilidad: orquestar detección, análisis, selección, simulación y purga con el estado de la sesión, para que la interfaz y la línea de órdenes solo llamen a métodos y reciban diccionarios aptos para JSON.
 
 ## Ficheros
@@ -48,15 +47,17 @@ class Expurgo:
 - `set_keep(changes)`: cada cambio `{"kind": "project"|"media_folder", "key": str, "keep": bool}`. `project` → añade/quita `key` en `keep_projects` (comparando por `norm`, guardando la ruta tal cual); `media_folder` → igual en `keep_media_prefixes`. Otro `kind` → `ServiceError`. Guarda config, rehace el plan sin escanear (requiere análisis: `NotAnalyzed`), borra la simulación y devuelve la vista.
 - `add_project(path)`: debe ser fichero `.prproj` existente (si no `ServiceError`); se añade a `extra_projects` y se guarda. `add_project_folder(folder)`: debe existir (si no `ServiceError`); a `project_folders`. `remove_project(path)`: lo quita de `extra_projects` y `keep_projects`. Ninguno de los tres reanaliza: el llamador llama después a `refresh_projects()`.
 - `set_options(...)`: valida (`unreferenced_min_age_days` int ≥ 0, si no `ServiceError`), guarda; si hay análisis rehace el plan y borra la simulación. Devuelve `state()`.
-- `simulate()`: requiere análisis (`NotAnalyzed`). Rehace el plan con `now=time.time()`, lo guarda como **plan simulado** y devuelve `plan_to_dict` + `{"simulated": True, "sample": primeras 50 rutas de delete_files}`.
-- `purge(fingerprint, ...)`: sin análisis → `NotAnalyzed`; sin plan simulado o `fingerprint` distinto del suyo → `SimulationRequired`; `adobe_apps()` no vacío → `PurgeBlocked` con las apps en el mensaje. Ejecuta `purga.execute_plan(plan_simulado, cache_dir, use_recycle_bin, log_path, progress=lambda h,t: progress("purga",h,t), cancel)`. Después borra análisis y simulación (hay que reanalizar). Devuelve `dataclasses.asdict(result)` (las tuplas de `skipped` como listas).
-- `history()`: `purga.read_history(log_path)`. `adobe_apps()`: `deteccion.running_adobe_apps()`; si lanza `RuntimeError`, se propaga como `ServiceError` con el mismo mensaje.
+- Todo cambio de configuración anula antes la simulación, se guarda y solo entonces vale en memoria: si el guardado falla, no queda ni la marca ni una huella con la que purgar. Se aplica sobre lo que haya en `config.json`, no sobre la copia en memoria: así dos ventanas no se pisan las marcas. `cache_dir` es siempre la de la sesión.
+- Marcar (`keep: true`) un proyecto que no está listado → `ServiceError`.
+- `simulate()`: requiere análisis (`NotAnalyzed`). Exige que la caché siga como al analizar (`NotAnalyzed` si no), relee la configuración y los proyectos, rehace el plan con `now=time.time()`, lo guarda como **plan simulado** y devuelve `plan_to_dict` + `{"simulated": True, "sample": primeras 50 rutas de delete_files}`. `blockers` lleva los motivos por los que no se puede purgar; a los de `plan` se suma que Premiere guarde las fichas en otra carpeta (`deteccion.split_database`) y que la unidad no tenga papelera si está pedida.
+- `purge(fingerprint, ...)`: reserva caché, archivo de fotos y configuración entre procesos (`bloqueo.exclusive`; `Busy` si otro las tiene). Sin análisis → `NotAnalyzed`; configuración cambiada por otra instancia → `SimulationRequired`; sin plan simulado o huella distinta → `SimulationRequired`; plan con `blockers` → `PurgeBlocked`; apps de Adobe abiertas → `PurgeBlocked`; algún proyecto cambiado desde la simulación → `SimulationRequired`; caché cambiada desde el análisis → `NotAnalyzed`; y otra vez las apps, justo antes de borrar. Ejecuta `purga.execute_plan(...)`. Termine bien o falle, después borra análisis y simulación (hay que reanalizar). Devuelve `dataclasses.asdict(result)` (las tuplas de `skipped` como listas).
+- `history()`: `purga.read_history(log_path)`. `adobe_apps()`: `deteccion.running_adobe_apps()`; si lanza `RuntimeError`, se propaga como `ServiceError` con el mismo mensaje. `cache_writing() -> bool`: `cache.is_being_written(cache_dir, ahora)`; sin carpeta, `False`; `OSError` → `ServiceError`. Las dos, sin cerrojo.
 
 ## Errores
 - Los de arriba. `cache.AnalysisCancelled` y `cache.CacheFolderError` se dejan propagar tal cual.
 
 ## Dependencias
-- Internas: `config`, `deteccion`, `cache`, `proyectos`, `plan`, `purga`. Externas: ninguna.
+- Internas: `bloqueo`, `config`, `deteccion`, `cache`, `proyectos`, `plan`, `purga`. Externas: ninguna.
 
 ## Cortes
 - `set_keep`, `add_*`, `set_options` guardan la config con escritura atómica (`config.save_config`). La purga escribe historial al final (ver `purga`).

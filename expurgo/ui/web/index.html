@@ -9,129 +9,202 @@
 </head>
 <body>
 <div class="body">
-  <!-- Cabecera: marca + carpeta de caché -->
-  <div class="head">
-    <div class="brand">
-      <h1 class="logo"><span class="shade" aria-hidden="true">▓▒░</span><span class="word">EXPURGO</span><span class="ver">v0.1</span></h1>
-      <div class="subtitle">limpieza selectiva de la<br><b>caché de medios de Premiere Pro</b></div>
+  <!-- 1. Quién soy y qué caché miro -->
+  <header class="top">
+    <h1 class="logo"><button type="button" class="logo-btn" id="aboutBtn" aria-haspopup="dialog" aria-label="Expurgo: acerca de" title="Acerca de Expurgo"><canvas class="brandmark" id="mark"></canvas></button></h1>
+    <div class="dirt" id="dirt"><span id="dirtText">suciedad: sin medir</span><div class="pbar" id="dirtBar" aria-hidden="true" hidden><i id="dirtFill"></i></div></div>
+    <div class="brand-actions">
+      <button class="btn mini" id="cleanBtn" disabled>Volver al estado limpio</button>
+      <button class="btn mini" id="photosBtn">Fotos <kbd>f</kbd></button>
     </div>
+  </header>
 
-    <section class="panel" aria-labelledby="t1">
-      <header class="ptitle"><span class="tk">┤</span><span class="num">1</span><h2 id="t1">carpeta de caché</h2><span class="tk">├</span></header>
-      <div class="pmeta">Media Cache · Media Cache Files · Peak Files</div>
-      <div class="src">
-        <div class="line">
-          <span class="prompt" aria-hidden="true">❯</span>
-          <span class="path" id="cachePath">—</span>
-          <span class="chip" id="cacheSource">—</span>
-          <select class="loc" id="locSelect" aria-label="Ubicaciones detectadas"></select>
-          <button class="btn" id="changeBtn">Cambiar… <kbd>c</kbd></button>
-        </div>
-        <div class="line">
-          <button class="btn run" id="analyzeBtn">▶ Analizar <kbd>a</kbd></button>
-          <div class="progwrap">
-            <div class="pbar" id="progressBar" role="progressbar" aria-label="Progreso de la tarea" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="progressFill"></i></div>
-            <span class="pct" id="progressText">—</span>
-          </div>
-          <span class="stat" id="analyzeStat">sin analizar</span>
-        </div>
-      </div>
-      <div class="panel-error" id="error1" hidden></div>
-    </section>
-  </div>
+  <section class="source" aria-label="Carpeta de caché">
+    <span class="prompt" aria-hidden="true">❯</span>
+    <span class="path" id="cachePath">—</span>
+    <span class="chip" id="cacheSource">—</span>
+    <select class="loc" id="locSelect" aria-label="Ubicaciones detectadas"></select>
+    <button class="btn mini change" id="changeBtn">Cambiar… <kbd>c</kbd></button>
+    <span class="stat" id="analyzeStat">sin analizar</span>
+    <span class="pct" id="progressText">—</span>
+    <button class="btn mini run" id="analyzeBtn">▶ Analizar <kbd>a</kbd></button>
+    <div class="pbar" id="progressBar" role="progressbar" aria-label="Progreso de la tarea" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="progressFill"></i></div>
+    <div class="panel-error" id="error1" hidden></div>
+  </section>
+
+  <!-- 2. El resultado: qué queda y qué se va -->
+  <section class="balance" aria-label="Resumen">
+    <div class="kpi keep"><div class="val" id="keepVal">0<small>B</small></div><div class="txt"><div class="lbl">se conserva</div><div class="sub" id="keepPct"></div></div></div>
+    <div class="kpi purge"><div class="txt"><div class="lbl">se purga</div><div class="sub" id="purgeSub"></div></div><div class="val" id="purgeVal">0<small>B</small></div></div>
+    <div class="stack" id="stack" role="img" aria-label="Barra proporcional de la caché por proyecto"></div>
+  </section>
 
   <div class="main">
-    <!-- Columna izquierda -->
-    <div class="col left">
-      <section class="panel active" aria-labelledby="t2">
-        <header class="ptitle"><span class="tk">┤</span><span class="num">2</span><h2 id="t2">proyectos</h2><span class="tk">├</span></header>
-        <div class="pmeta" id="projectsMeta">sin análisis</div>
-        <div class="tools">
-          <button class="btn mini" id="addProjectBtn">Añadir proyecto…</button>
-          <button class="btn mini" id="addFolderBtn">Añadir carpeta…</button>
+    <!-- 3. Lo que se decide -->
+    <section class="panel active" aria-labelledby="t2">
+      <header class="ptitle"><h2 id="t2">proyectos</h2></header>
+      <div class="listbar">
+        <span class="pmeta" id="projectsMeta">sin análisis</span>
+        <button class="btn mini" id="addProjectBtn">Añadir proyecto…</button>
+        <button class="btn mini" id="addFolderBtn">Añadir carpeta…</button>
+      </div>
+      <div class="list" id="list">
+        <div class="colhead">
+          <button type="button" class="sort" data-sort="keep" aria-label="Ordenar por cons. · orden original"><span>cons.</span><span class="arrow" aria-hidden="true"></span></button><button type="button" class="sort" data-sort="label" aria-label="Ordenar por proyecto · orden original"><span>proyecto</span><span class="arrow" aria-hidden="true"></span></button><button type="button" class="sort" data-sort="bar" aria-label="Ordenar por caché · orden original"><span>caché</span><span class="arrow" aria-hidden="true"></span></button><button type="button" class="sort r" data-sort="bytes" aria-label="Ordenar por tamaño · orden original"><span>tamaño</span><span class="arrow" aria-hidden="true"></span></button><button type="button" class="sort r" data-sort="media" aria-label="Ordenar por medios · orden original"><span>medios</span><span class="arrow" aria-hidden="true"></span></button><button type="button" class="sort r" data-sort="updated" aria-label="Ordenar por actualizado · orden original"><span>actualizado</span><span class="arrow" aria-hidden="true"></span></button><button type="button" class="sort r" data-sort="status" aria-label="Ordenar por estado · orden original"><span>estado</span><span class="arrow" aria-hidden="true"></span></button>
         </div>
-        <div class="list" id="list">
-          <div class="colhead" aria-hidden="true">
-            <span>cons.</span><span></span><span>proyecto</span><span>caché</span><span class="r">tamaño</span><span class="r">medios</span><span class="r">estado</span>
+        <div id="rows" role="listbox" aria-label="Proyectos y medios"></div>
+      </div>
+      <div class="panel-error" id="error2" hidden></div>
+    </section>
+
+    <div class="side">
+      <!-- 4. Lo que se consulta: de uno en uno -->
+      <section class="panel views">
+        <div class="tabs" role="tablist" aria-label="Consulta">
+          <button role="tab" id="tab-mapa" aria-controls="v-mapa" aria-selected="true">mapa</button>
+          <button role="tab" id="tab-peak" aria-controls="v-peak" aria-selected="false" tabindex="-1">peak files</button>
+          <button role="tab" id="tab-registro" aria-controls="v-registro" aria-selected="false" tabindex="-1">registro<span class="n" id="logCount" hidden></span></button>
+        </div>
+        <div class="view" id="v-mapa" role="tabpanel" aria-labelledby="tab-mapa">
+          <div class="tmap" id="tmap" role="img" aria-label="Mapa de bloques de la caché por proyecto"></div>
+          <div class="legend"><span><i class="sw keep"></i>se conserva</span><span><i class="sw hatch"></i>se purga</span></div>
+        </div>
+        <div class="view" id="v-peak" role="tabpanel" aria-labelledby="tab-peak" hidden>
+          <p class="vmeta" id="peakMeta">escala log</p>
+          <div class="hist">
+            <div class="yaxis" id="yaxis" aria-hidden="true"></div>
+            <div class="cols" id="hist" role="img" aria-label="Tamaño de Peak Files por día, escala logarítmica"></div>
           </div>
-          <div id="rows" role="listbox" aria-label="Proyectos y medios"></div>
         </div>
-        <div class="panel-error" id="error2" hidden></div>
-      </section>
-
-      <section class="panel" aria-labelledby="t6">
-        <header class="ptitle"><span class="tk">┤</span><span class="num">6</span><h2 id="t6">registro</h2><span class="tk">├</span></header>
-        <div class="pmeta">expurgo.log</div>
-        <div class="log" id="log" role="log" aria-label="Registro de la sesión"></div>
-      </section>
-    </div>
-
-    <!-- Columna derecha -->
-    <div class="col right">
-      <section class="panel" aria-labelledby="t3">
-        <header class="ptitle"><span class="tk">┤</span><span class="num">3</span><h2 id="t3">mapa de la caché</h2><span class="tk">├</span></header>
-        <div class="pmeta legend"><span><i class="sw keep"></i>se conserva</span><span><i class="sw hatch"></i>se purga</span></div>
-        <div class="tmap" id="tmap" role="img" aria-label="Mapa de bloques de la caché por proyecto"></div>
-      </section>
-
-      <section class="panel" aria-labelledby="t4">
-        <header class="ptitle"><span class="tk">┤</span><span class="num">4</span><h2 id="t4">Peak Files por día</h2><span class="tk">├</span></header>
-        <div class="pmeta" id="peakMeta">escala log</div>
-        <div class="hist">
-          <div class="yaxis" id="yaxis" aria-hidden="true"></div>
-          <div class="cols" id="hist" role="img" aria-label="Tamaño de Peak Files por día, escala logarítmica"></div>
+        <div class="view" id="v-registro" role="tabpanel" aria-labelledby="tab-registro" hidden>
+          <div class="log" id="log" role="log" aria-label="Registro de la sesión"></div>
         </div>
       </section>
 
+      <!-- 5. Lo que se ejecuta -->
       <section class="panel" aria-labelledby="t5">
-        <header class="ptitle"><span class="tk">┤</span><span class="num">5</span><h2 id="t5">resumen</h2><span class="tk">├</span></header>
+        <header class="ptitle"><h2 id="t5">purga</h2></header>
         <div class="pmeta" id="sumMeta">modo: sin analizar</div>
-        <div class="sum">
-          <div class="big">
-            <div class="kpi keep">
-              <div class="lbl">se conserva</div>
-              <div class="val" id="keepVal">0<small>B</small></div>
-              <div class="sub" id="keepPct">0,0 % de la caché</div>
-            </div>
-            <div class="kpi purge">
-              <div class="lbl">se purga</div>
-              <div class="val" id="purgeVal">0<small>B</small></div>
-              <div class="sub" id="purgeSub">+ <b>0</b> fichas huérfanas</div>
-            </div>
-          </div>
-          <div class="stack" id="stack" role="img" aria-label="Barra proporcional de la caché por proyecto"></div>
-          <div>
-            <div class="zoom-l"><span>detalle de lo que se purga</span><b id="zoomTot">0 B</b></div>
-            <div class="zoom" id="zoom" aria-hidden="true"></div>
-          </div>
-          <div class="options" id="options">
-            <label class="opt"><input type="checkbox" id="optRecycle"> Mandar a la papelera</label>
-            <label class="opt"><span>Caché sin ficha: purgar con más de</span> <input type="number" id="optAge" min="0" step="1" inputmode="numeric" aria-label="Días mínimos de caché sin ficha"> <span>días</span></label>
-          </div>
-          <div class="actions">
-            <button class="btn sim" id="simBtn">◇ Simular purga <kbd>s</kbd></button>
-            <button class="btn purge" id="purgeBtn" disabled>✖ Purgar <kbd>p</kbd></button>
-          </div>
-          <div class="hint" id="sumHint">Purgar pide confirmación · la simulación no borra nada</div>
+        <div class="zoom-l"><span>detalle de lo que se purga</span><b id="zoomTot">0 B</b></div>
+        <div class="zoom" id="zoom" aria-hidden="true"></div>
+        <div class="options" id="options">
+          <label class="opt"><span>Caché sin ficha: purgar con más de</span> <input type="number" id="optAge" min="0" step="1" inputmode="numeric" aria-label="Días mínimos de caché sin ficha"> <span>días</span></label>
+          <label class="opt"><input type="checkbox" id="optRecycle"> Mandar a la papelera</label>
         </div>
+        <div class="actions">
+          <button class="btn sim" id="simBtn">◇ Simular purga <kbd>s</kbd></button>
+          <button class="btn purge" id="purgeBtn" disabled>✖ Purgar <kbd>p</kbd></button>
+        </div>
+        <div class="hint" id="sumHint"></div>
         <div class="panel-error" id="error5" hidden></div>
       </section>
     </div>
   </div>
 
   <footer class="status">
-    <span><kbd>␣</kbd>conservar</span>
-    <span><kbd>↑↓</kbd>moverse</span>
-    <span><kbd>a</kbd>analizar</span>
-    <span><kbd>s</kbd>simular</span>
-    <span><kbd>p</kbd>purgar</span>
-    <span><kbd>c</kbd>cambiar</span>
+    <span class="keys" id="mainKeys"><span><kbd>↑↓</kbd>moverse</span><span><kbd>␣</kbd>conservar</span></span>
+    <span class="keys" id="photoKeys" hidden><span><kbd>↑↓</kbd>elegir foto</span><span><kbd>Esc</kbd>cerrar</span></span>
     <div class="right">
-      <span id="appsStatus" class="ok">Premiere Pro cerrado ✓</span>
-      <span id="lastPurge">última purga: nunca</span>
+      <span id="lastPurge" class="last">última purga: nunca</span>
+      <span class="lamps" role="status"><span id="appsLamp" class="lamp open">Premiere cerrado</span><span id="writingLamp" class="lamp writing">sin escribir caché</span></span>
     </div>
   </footer>
 </div>
+<section class="photos" id="photosView" role="dialog" aria-modal="true" aria-label="Fotos de la caché" hidden>
+  <section class="panel" aria-labelledby="t7"><header class="ptitle"><h2 id="t7">carpeta de archivo</h2></header>
+    <div class="ph-archive">
+      <span class="path" id="archivePath">—</span>
+      <button class="btn mini" id="archiveChangeBtn">Cambiar…</button>
+      <button class="btn mini" id="archiveDefaultBtn">Usar la predeterminada</button>
+      <label class="opt"><span>Avisar si la suciedad pasa de</span><input type="number" id="dirtLimit" min="0" step="1" inputmode="numeric"><span>GB (0 = nunca)</span></label>
+      <button class="btn" id="photosCloseBtn">Cerrar <kbd>Esc</kbd></button>
+    </div></section>
+  <div class="ph-main">
+    <div class="ph-left">
+      <section class="panel active" aria-labelledby="t8"><header class="ptitle"><h2 id="t8">fotos</h2></header><div class="pmeta" id="photosMeta"></div>
+        <div class="tools"><button class="btn mini" id="newPhotoBtn">Nueva foto…</button></div>
+        <div class="ph-scroll" id="photoList" role="listbox" tabindex="0" aria-labelledby="t8"></div>
+        <p class="ph-empty" id="photosEmpty" hidden></p>
+      </section>
+      <section class="panel" aria-labelledby="t10"><header class="ptitle"><h2 id="t10">última recuperación</h2></header>
+        <div class="ph-undo">
+          <p class="ph-hint" id="undoText"></p><p class="ph-hint why" id="undoWhy"></p>
+          <div class="ph-acts"><button class="btn mini" id="undoBtn" aria-describedby="undoWhy">Deshacer</button><button class="btn mini" id="discardBtn">Liberar espacio</button></div>
+        </div></section></div>
+    <section class="panel" aria-labelledby="t9"><header class="ptitle"><h2 id="t9">detalle</h2></header>
+      <p class="ph-empty" id="paneEmpty" hidden></p>
+      <div class="ph-pane" id="paneDetail" hidden><h3 id="detailTitle" tabindex="-1"></h3>
+        <dl class="ph-data" id="detailData"></dl>
+        <div class="ph-scroll" id="detailGroups" tabindex="0" role="region" aria-label="Contenido de la foto"></div>
+        <p class="ph-hint">Los proyectos comparten medios: sus tamaños no se suman.</p>
+        <div class="ph-acts"><button class="btn run" id="recoverBtn">Recuperar…</button><button class="btn" id="updateBtn" aria-describedby="detailWhy">Actualizar</button><button class="btn" id="referenceBtn">Marcar como referencia</button></div>
+        <div class="ph-acts"><button class="btn mini" id="mediaBtn">Buscar medios desaparecidos</button><button class="btn mini end" id="deleteBtn">Borrar foto</button></div>
+        <p class="ph-hint why" id="detailWhy"></p>
+      </div>
+      <form class="ph-pane" id="paneNew" hidden novalidate><h3 tabindex="-1">Nueva foto</h3>
+        <label class="ph-field">Nombre<input id="newName" maxlength="80" autocomplete="off" aria-describedby="newNameHelp"></label>
+        <p class="ph-hint" id="newNameHelp"></p>
+        <label class="ph-field">Nota (opcional)<textarea id="newNote" rows="3"></textarea></label>
+        <fieldset class="ph-modes"><legend>Qué se guarda</legend>
+          <label><input type="radio" name="newKind" id="newClean" value="limpia"><span><span id="newCleanLabel">Limpia</span><small>Solo la caché de los proyectos y carpetas marcados «conservar».</small></span></label>
+          <label><input type="radio" name="newKind" id="newFull" value="completa"><span><span id="newFullLabel">Completa</span><small>Toda la caché, tal como está ahora.</small></span></label>
+        </fieldset>
+        <p class="ph-hint" id="newRefHint">Será la foto de referencia: con ella se mide la suciedad.</p>
+        <div class="ph-acts"><button class="btn run" id="createBtn" type="submit" aria-describedby="newWhy">Crear foto</button><button class="btn" type="button" data-back>Volver al detalle</button></div>
+        <p class="ph-hint why" id="newWhy"></p>
+      </form>
+      <div class="ph-pane" id="paneMode" hidden><h3 id="modeTitle" tabindex="-1"></h3>
+        <fieldset class="ph-modes"><legend>Paso 1 de 2 · qué se recupera</legend>
+          <label><input type="radio" name="mode" value="exacta"><span>Toda la foto<small>La caché queda igual que la foto: se quita todo lo que no esté en ella.</small></span></label>
+          <label><input type="radio" name="mode" value="conservar" id="modeKeep"><span>Toda la foto, respetando lo marcado «conservar»<small id="modeKeepHelp"></small></span></label>
+          <label><input type="radio" name="mode" value="parcial"><span>Solo algunos proyectos o carpetas<small>Trae lo que elijas y no quita nada.</small></span></label>
+        </fieldset>
+        <div class="ph-scroll" id="modeGroups" role="group" aria-label="Qué se trae de la foto"></div>
+        <p class="ph-hint" id="modeCount"></p>
+        <div class="ph-acts"><button class="btn run" id="compareBtn" aria-describedby="modeWhy">Comparar</button><button class="btn" data-back>Volver al detalle</button></div>
+        <p class="ph-hint why" id="modeWhy"></p>
+      </div>
+      <div class="ph-pane" id="paneDiff" hidden><h3 id="diffTitle" tabindex="-1"></h3>
+        <p class="ph-hint" id="diffInfo"></p>
+        <div class="ph-diff">
+          <div class="out"><span class="lbl">se quita de la caché</span><span class="val" id="outVal"></span><span class="ph-hint" id="outSub"></span><div class="ph-scroll" id="outGroups" tabindex="0" role="region" aria-label="Lo que se quita"></div></div>
+          <div class="in"><span class="lbl">se trae de la foto</span><span class="val" id="inVal"></span><span class="ph-hint" id="inSub"></span><div class="ph-scroll" id="inGroups" tabindex="0" role="region" aria-label="Lo que se trae"></div></div>
+        </div>
+        <p class="ph-hint" id="diffNote"></p><p class="ph-hint why" id="diffWarn"></p>
+        <div class="ph-acts"><button class="btn purge" id="restoreBtn" aria-describedby="diffWhy">Recuperar</button><button class="btn" id="diffBackBtn">Cambiar modo</button></div>
+        <p class="ph-hint why" id="diffWhy"></p>
+      </div>
+      <div class="ph-pane" id="paneMedia" hidden><h3 id="mediaTitle" tabindex="-1"></h3>
+        <p class="ph-hint why" id="mediaInfo"></p><p class="ph-hint" id="mediaOther"></p>
+        <div class="ph-scroll" id="mediaFolders" tabindex="0" role="region" aria-label="Carpetas con medios desaparecidos"></div>
+        <div class="ph-acts"><button class="btn" data-back>Volver al detalle</button></div>
+      </div></section></div>
+  <div class="ph-foot">
+    <div class="panel-error" id="errorPhotos" role="alert" hidden></div>
+    <div class="ph-task">
+      <div class="pbar" id="photosBar" role="progressbar" aria-label="Progreso de la tarea" aria-valuemin="0" aria-valuemax="100" hidden><i id="photosFill"></i></div>
+      <span class="msg" id="photosMsg"></span>
+      <button class="btn mini" id="photosCancelBtn" hidden>Cancelar</button>
+    </div>
+    <div class="sr-only" id="photosLive" role="status"></div>
+  </div></section>
+<dialog class="about" id="aboutView" aria-labelledby="aboutName">
+  <canvas class="about-mark" id="aboutMark" role="img" aria-label="Expurgo"></canvas>
+  <div class="about-text">
+    <h2 id="aboutName">Expurgo</h2>
+    <p class="about-synopsis" id="aboutSynopsis"></p>
+    <p class="about-description" id="aboutDescription"></p>
+    <h3>Créditos</h3>
+    <p><b>Jaime Alekos Miralles</b><br>Idea, diseño y dirección</p>
+    <p>Letra del dibujo: Geist Mono (licencia OFL)</p>
+    <p><a id="aboutLink" target="_blank" rel="noopener"></a></p>
+  </div>
+  <form method="dialog"><button class="btn mini">Cerrar <kbd>Esc</kbd></button></form>
+</dialog>
+<script src="fotos.js"></script>
 <script src="app.js"></script>
+<script src="marca.js"></script>
+<script src="consulta.js"></script>
+<script src="acerca.js"></script>
 </body>
 </html>

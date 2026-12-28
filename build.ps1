@@ -8,6 +8,11 @@ $dist = Join-Path $build 'dist'
 $deploy = Join-Path $env:LOCALAPPDATA 'Programs\Expurgo'
 $icon = Join-Path $root 'recursos\expurgo.ico'
 
+# Con el programa abierto sus ficheros están bloqueados y el despliegue quedaría a medias.
+$running = Get-Process -Name 'Expurgo', 'expurgo-cli' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -and $_.Path.StartsWith($deploy + '\', [StringComparison]::OrdinalIgnoreCase) }
+if ($running) { throw "Expurgo está abierto en $deploy. Ciérralo y vuelve a compilar." }
+
 if (-not (Test-Path $py)) {
     python -m venv (Join-Path $root '.venv')
     & $py -m pip install -q -r (Join-Path $root 'requirements-dev.txt')
@@ -27,8 +32,14 @@ if ($LASTEXITCODE) { throw 'PyInstaller falló (Expurgo).' }
 if ($LASTEXITCODE) { throw 'PyInstaller falló (expurgo-cli).' }
 Copy-Item (Join-Path $dist 'expurgo-cli\expurgo-cli.exe') (Join-Path $dist 'Expurgo') -Force
 
-# Despliegue: espejo de la compilación sin tocar datos\ (config, índice, historial).
+# Despliegue: espejo solo de _internal y copia de los dos .exe.
+# No se usa /MIR sobre toda la carpeta porque borraría datos\, Cache_Archivo\
+# y cualquier carpeta de fotos que el usuario ponga ahí.
 New-Item -ItemType Directory -Force -Path $deploy | Out-Null
-robocopy (Join-Path $dist 'Expurgo') $deploy /MIR /XD datos /NFL /NDL /NJH /NJS /NP | Out-Null
+$internal = Join-Path $deploy '_internal'
+New-Item -ItemType Directory -Force -Path $internal | Out-Null
+robocopy (Join-Path $dist 'Expurgo\_internal') $internal /MIR /R:2 /W:2 /NFL /NDL /NJH /NJS /NP | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "robocopy falló con código $LASTEXITCODE." }
+Copy-Item (Join-Path $dist 'Expurgo\Expurgo.exe') $deploy -Force
+Copy-Item (Join-Path $dist 'Expurgo\expurgo-cli.exe') $deploy -Force
 Write-Output "Desplegado en $deploy"

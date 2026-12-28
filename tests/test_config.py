@@ -10,6 +10,7 @@ import pytest
 
 from expurgo import config as cfgmod
 from expurgo.config import (
+    ARCHIVE_FOLDER,
     DATA_ENV,
     DEFAULT_UNREFERENCED_MIN_AGE_DAYS,
     Config,
@@ -17,6 +18,7 @@ from expurgo.config import (
     app_dir,
     config_path,
     data_dir,
+    default_archive_dir,
     load_config,
     save_config,
 )
@@ -128,6 +130,11 @@ def test_non_object_json_raises_config_error(tmp_path):
         {"unreferenced_min_age_days": True},
         {"use_recycle_bin": "si"},
         {"use_recycle_bin": 1},
+        {"archive_dir": 5},
+        {"reference_photo": ["foto"]},
+        {"dirt_limit_gb": -1},
+        {"dirt_limit_gb": "5"},
+        {"dirt_limit_gb": True},
     ],
 )
 def test_wrong_field_type_raises_config_error(tmp_path, payload):
@@ -159,6 +166,9 @@ def test_unknown_keys_ignored_and_missing_keys_default(tmp_path):
     assert loaded.project_folders == []
     assert loaded.unreferenced_min_age_days == 0
     assert loaded.use_recycle_bin is False
+    assert loaded.archive_dir == ""
+    assert loaded.reference_photo == ""
+    assert loaded.dirt_limit_gb == 5
     assert DEFAULT_UNREFERENCED_MIN_AGE_DAYS == 30
 
 
@@ -173,3 +183,59 @@ def test_save_writes_readable_unicode(tmp_path):
     path = tmp_path / "config.json"
     save_config(Config(cache_dir=r"D:\Vídeos"), str(path))
     assert "Vídeos" in path.read_text(encoding="utf-8")
+
+
+def test_old_config_without_photo_fields_still_loads(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps({"cache_dir": r"C:\cache"}),
+        encoding="utf-8",
+    )
+    loaded = load_config(str(path))
+    assert loaded.cache_dir == r"C:\cache"
+    assert loaded.archive_dir == ""
+    assert loaded.reference_photo == ""
+    assert loaded.dirt_limit_gb == 5
+
+
+def test_photo_fields_roundtrip(tmp_path):
+    path = str(tmp_path / "config.json")
+    cfg = Config(
+        archive_dir=r"D:\Fotos",
+        reference_photo="2026.12.20 - Limpia",
+        dirt_limit_gb=0,
+    )
+    save_config(cfg, path)
+    loaded = load_config(path)
+    assert loaded.archive_dir == r"D:\Fotos"
+    assert loaded.reference_photo == "2026.12.20 - Limpia"
+    assert loaded.dirt_limit_gb == 0
+
+
+def test_default_archive_dir_joins_app_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(cfgmod, "app_dir", lambda: str(tmp_path))
+    assert ARCHIVE_FOLDER == "Cache_Archivo"
+    assert default_archive_dir() == os.path.join(
+        str(tmp_path), "Cache_Archivo"
+    )
+
+
+def test_save_config_os_error_becomes_config_error(tmp_path, monkeypatch):
+    path = str(tmp_path / "config.json")
+
+    def fail_replace(source, target):
+        raise PermissionError("disco lleno")
+
+    monkeypatch.setattr(cfgmod.os, "replace", fail_replace)
+    with pytest.raises(ConfigError) as exc:
+        save_config(Config(), path)
+    message = str(exc.value)
+    assert path in message
+    assert "disco lleno" in message
+
+
+def test_load_accepts_bom(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text('{"keep_projects": ["C:\\\\P\\\\a.prproj"]}', encoding="utf-8-sig")
+
+    assert load_config(str(path)).keep_projects == ["C:\\P\\a.prproj"]

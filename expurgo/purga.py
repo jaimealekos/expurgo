@@ -5,11 +5,12 @@ import json
 import os
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Callable
 
 from expurgo.cache import norm
+from expurgo.errores import PurgeBlocked
 from expurgo.plan import Plan
 
 RECYCLE_BATCH = 200
@@ -20,7 +21,14 @@ _FOF_SILENT = 0x0004
 _FOF_NOCONFIRMATION = 0x0010
 _FOF_ALLOWUNDO = 0x0040
 _FOF_NOERRORUI = 0x0400
-_RECYCLE_FLAGS = _FOF_ALLOWUNDO | _FOF_NOCONFIRMATION | _FOF_SILENT | _FOF_NOERRORUI
+_FOF_WANTNUKEWARNING = 0x4000
+_RECYCLE_FLAGS = (
+    _FOF_ALLOWUNDO
+    | _FOF_NOCONFIRMATION
+    | _FOF_SILENT
+    | _FOF_NOERRORUI
+    | _FOF_WANTNUKEWARNING
+)
 _PEAK_FOLDER = "Peak Files"
 
 
@@ -32,7 +40,9 @@ class PurgeResult:
     removed_dirs: int
     skipped: list[tuple[str, str]]
     recycled: bool
+    cancelled: bool
     elapsed_s: float
+    warning: str = ""
 
 
 class _SHFILEOPSTRUCTW(ctypes.Structure):
@@ -48,17 +58,59 @@ class _SHFILEOPSTRUCTW(ctypes.Structure):
     ]
 
 
-def _recycle(paths: list[str]) -> None:
-    """Mueve `paths` a la papelera de Windows en una sola llamada."""
-    if not paths:
-        return
-    source = "\0".join(paths) + "\0\0"
+class _SHQUERYRBINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint),
+        ("i64Size", ctypes.c_longlong),
+        ("i64NumItems", ctypes.c_longlong),
+    ]
+
+
+def recycle_bin_available(root: str) -> bool:
+    """Indica si la unidad de `root` admite la papelera de reciclaje."""
+    drive = os.path.splitdrive(os.path.abspath(root))[0]
+    if not drive:
+        return False
+    query_root = drive if drive.endswith(("\\", "/")) else drive + "\\"
+    info = _SHQUERYRBINFO()
+    info.cbSize = ctypes.sizeof(info)
+    result = ctypes.windll.shell32.SHQueryRecycleBinW(
+        query_root, ctypes.byref(info)
+    )
+    return result >= 0
+
+
+def no_recycle_bin_message(root: str) -> str:
+    return (
+        f"La unidad de {root} no tiene papelera de reciclaje. "
+        "Desactiva la opción de papelera para borrar definitivamente."
+    )
+
+
+def _shell_delete(source: str) -> tuple[int, bool]:
     operation = _SHFILEOPSTRUCTW()
     operation.wFunc = _FO_DELETE
     operation.pFrom = source
     operation.fFlags = _RECYCLE_FLAGS
     shell32 = ctypes.windll.shell32
-    shell32.SHFileOperationW(ctypes.byref(operation))
+    shell32.SHFileOperationW.restype = ctypes.c_int
+    code = shell32.SHFileOperationW(ctypes.byref(operation))
+    return int(code), bool(operation.fAnyOperationsAborted)
+
+
+def _recycle(paths: list[str]) -> None:
+    """Mueve `paths` a la papelera de Windows en una sola llamada."""
+    if not paths:
+        return
+    source = "\0".join(paths) + "\0\0"
+    code, aborted = _shell_delete(source)
+    if code != 0 or aborted:
+        detail = f"código {code}"
+        if aborted:
+            detail += ", operación cancelada"
+        raise OSError(
+            f"SHFileOperationW no pudo mover a la papelera ({detail})"
+        )
 
 
 def _is_link(path: str) -> bool:
@@ -132,7 +184,6 @@ def _history_line(
     cache_root: str,
     result: PurgeResult,
     use_recycle_bin: bool,
-    cancelled: bool,
     fingerprint: str,
 ) -> dict:
     return {
@@ -144,7 +195,7 @@ def _history_line(
         "carpetas": result.removed_dirs,
         "omitidos": len(result.skipped),
         "papelera": use_recycle_bin,
-        "cancelada": cancelled,
+        "cancelada": result.cancelled,
         "huella": fingerprint,
     }
 
@@ -173,6 +224,137 @@ def read_history(log_path: str) -> list[dict]:
     return records
 
 
+class _Purge:
+    """Una purga en marcha: borra paso a paso y lleva la cuenta de lo hecho."""
+
+    def __init__(self, plan: Plan, cache_root: str, use_recycle_bin: bool) -> None:
+        self.plan = plan
+        self.cache_root = cache_root
+        self.use_recycle_bin = use_recycle_bin
+        self.started = time.monotonic()
+        self.deleted_files = 0
+        self.deleted_mcdb = 0
+        self.deleted_bytes = 0
+        self.removed_dirs = 0
+        self.skipped: list[tuple[str, str]] = []
+        self.cancelled = False
+        self.batch: list[tuple[str, str]] = []
+
+    def run(
+        self,
+        progress: Callable[[int, int], None] | None,
+        cancel: threading.Event | None,
+    ) -> None:
+        """Borra los ficheros y después las fichas; se detiene si se cancela."""
+        files = self.plan.delete_files
+        total = len(files) + len(self.plan.delete_mcdb)
+        done = 0
+        for kind, paths in (("file", files), ("mcdb", self.plan.delete_mcdb)):
+            retained = self._retained_mcdb() if kind == "mcdb" else set()
+            for path in paths:
+                if cancel is not None and cancel.is_set():
+                    self.cancelled = True
+                    return
+                done += 1
+                if path in retained:
+                    self.skipped.append((path, "alguno de sus ficheros no se pudo borrar"))
+                else:
+                    self._process(path, kind)
+                if progress is not None and done % _STEP == 0:
+                    progress(done, total)
+            # Las fichas esperan a saber qué ficheros se han borrado de verdad.
+            self._flush_recycle()
+        if progress is not None and (done == 0 or done % _STEP != 0):
+            progress(done, total)
+
+    def result(self) -> PurgeResult:
+        return PurgeResult(
+            deleted_files=self.deleted_files,
+            deleted_mcdb=self.deleted_mcdb,
+            deleted_bytes=self.deleted_bytes,
+            removed_dirs=self.removed_dirs,
+            skipped=self.skipped,
+            recycled=self.use_recycle_bin,
+            cancelled=self.cancelled,
+            elapsed_s=time.monotonic() - self.started,
+        )
+
+    def _retained_mcdb(self) -> set[str]:
+        """Fichas que deben quedarse porque alguno de sus ficheros se omitió."""
+        skipped = {norm(path) for path, _ in self.skipped}
+        return {
+            mcdb
+            for mcdb, files in self.plan.mcdb_files.items()
+            if any(norm(path) in skipped for path in files)
+        }
+
+    def _process(self, path: str, kind: str) -> None:
+        if not self._check_path(path):
+            return
+        if not self.use_recycle_bin:
+            self._delete(path, kind)
+            return
+        self.batch.append((path, kind))
+        if len(self.batch) >= RECYCLE_BATCH:
+            self._flush_recycle()
+
+    def _check_path(self, path: str) -> bool:
+        if _has_link_component(path, self.cache_root):
+            self.skipped.append((path, "enlace o unión de directorio"))
+            return False
+        if not is_inside(path, self.cache_root):
+            self.skipped.append((path, "fuera de la carpeta de caché"))
+            return False
+        if not os.path.exists(path):
+            return False
+        if not os.path.isfile(path) or _is_link(path):
+            self.skipped.append((path, "no es un fichero"))
+            return False
+        return True
+
+    def _count_deleted(self, kind: str, size: int) -> None:
+        if kind == "file":
+            self.deleted_files += 1
+        else:
+            self.deleted_mcdb += 1
+        self.deleted_bytes += size
+
+    def _delete(self, path: str, kind: str) -> None:
+        try:
+            size = os.path.getsize(path)
+            os.remove(path)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            self.skipped.append((path, f"en uso o sin permiso: {exc}"))
+            return
+        self._count_deleted(kind, size)
+
+    def _flush_recycle(self) -> None:
+        batch, self.batch = self.batch, []
+        measured: list[tuple[str, str, int]] = []
+        for path, kind in batch:
+            try:
+                measured.append((path, kind, os.path.getsize(path)))
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                self.skipped.append((path, f"en uso o sin permiso: {exc}"))
+        if not measured:
+            return
+        reason = "no se pudo mover a la papelera"
+        try:
+            _recycle([os.path.abspath(path) for path, _, _ in measured])
+        except OSError as exc:
+            # El lote pudo moverse a medias: se comprueba fichero a fichero.
+            reason = f"{reason}: {exc}"
+        for path, kind, size in measured:
+            if os.path.exists(path):
+                self.skipped.append((path, reason))
+            else:
+                self._count_deleted(kind, size)
+
+
 def execute_plan(
     plan: Plan,
     cache_root: str,
@@ -184,119 +366,35 @@ def execute_plan(
     """Ejecuta `plan` sobre `cache_root` con salvaguardas y anota el historial."""
     if not os.path.isdir(cache_root):
         raise FileNotFoundError(f"La carpeta de caché no existe: {cache_root}")
+    if use_recycle_bin and not recycle_bin_available(cache_root):
+        raise PurgeBlocked(no_recycle_bin_message(cache_root))
 
-    started = time.monotonic()
-    work: list[tuple[str, str]] = [(path, "file") for path in plan.delete_files]
-    work.extend((path, "mcdb") for path in plan.delete_mcdb)
-    total = len(work)
+    purge = _Purge(plan, cache_root, use_recycle_bin)
 
-    deleted_files = 0
-    deleted_mcdb = 0
-    deleted_bytes = 0
-    skipped: list[tuple[str, str]] = []
-    cancelled = False
-    done = 0
+    def record(result: PurgeResult) -> None:
+        _append_history(
+            log_path,
+            _history_line(cache_root, result, use_recycle_bin, plan.fingerprint),
+        )
 
-    def count_deleted(kind: str, size: int) -> None:
-        nonlocal deleted_files, deleted_mcdb, deleted_bytes
-        if kind == "file":
-            deleted_files += 1
-        else:
-            deleted_mcdb += 1
-        deleted_bytes += size
-
-    def checkpoint() -> bool:
-        if done % _STEP != 0:
-            return False
-        if progress is not None:
-            progress(done, total)
-        return cancel is not None and cancel.is_set()
-
-    def check_path(path: str) -> bool:
-        if _has_link_component(path, cache_root):
-            skipped.append((path, "enlace o unión de directorio"))
-            return False
-        if not is_inside(path, cache_root):
-            skipped.append((path, "fuera de la carpeta de caché"))
-            return False
-        if not os.path.exists(path):
-            return False
-        if not os.path.isfile(path) or _is_link(path):
-            skipped.append((path, "no es un fichero"))
-            return False
-        return True
-
-    def delete_one(path: str, kind: str) -> None:
-        if not check_path(path):
-            return
+    try:
+        purge.run(progress, cancel)
+        purge.removed_dirs = _remove_empty_dirs(os.path.join(cache_root, _PEAK_FOLDER))
+    except BaseException as exc:
+        # Lo ya borrado queda anotado aunque la purga no termine.
+        purge.cancelled = True
         try:
-            size = os.path.getsize(path)
-            os.remove(path)
-        except FileNotFoundError:
-            return
-        except OSError as exc:
-            skipped.append((path, f"en uso o sin permiso: {exc}"))
-            return
-        count_deleted(kind, size)
+            record(purge.result())
+        except OSError as log_error:
+            exc.add_note(f"Tampoco se pudo escribir el historial {log_path}: {log_error}")
+        raise
 
-    def flush_recycle(batch: list[tuple[str, str]]) -> None:
-        measured: list[tuple[str, str, int]] = []
-        for path, kind in batch:
-            try:
-                size = os.path.getsize(path)
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                skipped.append((path, f"en uso o sin permiso: {exc}"))
-                continue
-            measured.append((path, kind, size))
-        if not measured:
-            return
-        _recycle([os.path.abspath(path) for path, _, _ in measured])
-        for path, kind, size in measured:
-            if os.path.exists(path):
-                skipped.append((path, "no se pudo mover a la papelera"))
-            else:
-                count_deleted(kind, size)
-
-    if not use_recycle_bin:
-        for path, kind in work:
-            done += 1
-            delete_one(path, kind)
-            if checkpoint():
-                cancelled = done < total
-                break
-    else:
-        batch: list[tuple[str, str]] = []
-        for path, kind in work:
-            done += 1
-            if check_path(path):
-                batch.append((path, kind))
-                if len(batch) >= RECYCLE_BATCH:
-                    flush_recycle(batch)
-                    batch = []
-            if checkpoint():
-                cancelled = done < total
-                break
-        if not cancelled:
-            flush_recycle(batch)
-
-    if done == 0 or done % _STEP != 0:
-        if progress is not None:
-            progress(done, total)
-
-    removed_dirs = _remove_empty_dirs(os.path.join(cache_root, _PEAK_FOLDER))
-    result = PurgeResult(
-        deleted_files=deleted_files,
-        deleted_mcdb=deleted_mcdb,
-        deleted_bytes=deleted_bytes,
-        removed_dirs=removed_dirs,
-        skipped=skipped,
-        recycled=use_recycle_bin,
-        elapsed_s=time.monotonic() - started,
-    )
-    _append_history(
-        log_path,
-        _history_line(cache_root, result, use_recycle_bin, cancelled, plan.fingerprint),
-    )
+    result = purge.result()
+    try:
+        record(result)
+    except OSError as exc:
+        result = replace(
+            result,
+            warning=f"Purga hecha, pero no se pudo escribir el historial {log_path}: {exc}",
+        )
     return result

@@ -8,7 +8,8 @@ from xml.sax.saxutils import escape
 
 import pytest
 
-from expurgo import cache, config, deteccion, servicio
+from expurgo import bloqueo, cache, config, deteccion, servicio
+from expurgo.errores import Busy
 
 from tests.fabrica import make_file, make_mcdb
 
@@ -19,6 +20,8 @@ GUID = "12345678-1234-1234-1234-123456789abc"
 def datos(tmp_path, monkeypatch):
     data_dir = tmp_path / "datos"
     monkeypatch.setenv("EXPURGO_DATOS", str(data_dir))
+    # Sin esto, todas las pruebas compartirían el archivo de fotos del programa.
+    monkeypatch.setattr(config, "app_dir", lambda: str(tmp_path / "programa"))
     monkeypatch.setattr(deteccion, "find_cache_locations", lambda: [])
     monkeypatch.setattr(deteccion, "recent_projects", lambda: [])
     monkeypatch.setattr(deteccion, "running_adobe_apps", lambda: [])
@@ -40,7 +43,7 @@ def make_prproj(path, media=()):
         for item in media
     )
     with gzip.open(path, "wt", encoding="utf-8") as handle:
-        handle.write(body)
+        handle.write(f"<PremiereData>\n{body}\n</PremiereData>\n")
     return path
 
 
@@ -132,7 +135,8 @@ def test_analyze_returns_rows_and_coherent_totals(tmp_path, datos, monkeypatch):
     svc = new_service(datos, cache_root)
     view = svc.analyze()
 
-    assert set(view) == {"inventory", "plan", "warnings", "apps", "state"}
+    assert set(view) == {"inventory", "plan", "warnings", "dirt", "apps", "state"}
+    assert view["dirt"] is None
     inventory = view["inventory"]
     assert inventory["mcdb"] == 3
     assert inventory["unreadable"] == 0
@@ -313,7 +317,7 @@ def test_set_cache_dir_validates_saves_and_clears_analysis(tmp_path, datos):
     )
 
 
-def test_missing_kept_project_is_marked_and_does_not_conserve_cache(
+def test_missing_kept_project_blocks_the_purge(
     tmp_path, datos, monkeypatch
 ):
     cache_root = make_cache(tmp_path)
@@ -334,9 +338,10 @@ def test_missing_kept_project_is_marked_and_does_not_conserve_cache(
     assert row["status"] == "missing"
     assert row["keep"] is True
     simulated = svc.simulate()
-    assert cache.norm(alpha_file) in {
-        cache.norm(path) for path in simulated["sample"]
-    }
+    assert any("Alpha" in blocker for blocker in simulated["blockers"])
+    with pytest.raises(servicio.PurgeBlocked, match="Alpha"):
+        svc.purge(simulated["fingerprint"])
+    assert os.path.exists(alpha_file)
 
 
 def test_add_project_folder_and_refresh_lists_projects_without_autosave(
@@ -434,6 +439,21 @@ def test_adobe_apps_wraps_runtime_error(tmp_path, datos, monkeypatch):
         svc.adobe_apps()
 
 
+def test_cache_writing(tmp_path, datos, monkeypatch):
+    assert servicio.Expurgo(data_dir=str(datos)).cache_writing() is False
+
+    svc = new_service(datos, make_cache(tmp_path))
+    monkeypatch.setattr(servicio.cache, "is_being_written", lambda root, now: True)
+    assert svc.cache_writing() is True
+
+    def fail(root, now):
+        raise PermissionError("acceso denegado")
+
+    monkeypatch.setattr(servicio.cache, "is_being_written", fail)
+    with pytest.raises(servicio.ServiceError, match="acceso denegado"):
+        svc.cache_writing()
+
+
 def test_add_and_remove_project_config_and_validation(tmp_path, datos):
     cache_root = make_cache(tmp_path)
     svc = new_service(datos, cache_root)
@@ -527,6 +547,8 @@ def test_set_keep_media_folder_and_invalid_kind(tmp_path, datos):
 
 def test_simulate_sample_is_limited_to_50(tmp_path, datos):
     cache_root = make_cache(tmp_path)
+    # Sin ninguna ficha legible, la caché sin ficha no se purga.
+    make_mcdb(cache_root, "otra", "A:\\otra.mp4", [str(cache_root / "Media Cache Files" / "no.cfa")])
     for index in range(55):
         make_file(
             str(cache_root / "Media Cache Files" / f"suelta{index}.cfa"),
@@ -674,3 +696,255 @@ def test_state_lists_manually_added_projects(datos, tmp_path):
     svc = new_service(datos)
     svc.add_project(str(project))
     assert svc.state()["extra_projects"] == [str(project)]
+
+
+def analyzed_with_project(tmp_path, datos, monkeypatch, keep=True):
+    """Servicio analizado con Alpha listado y su caché en disco."""
+    cache_root = make_cache(tmp_path)
+    project_path, cache_file, mcdb = add_project_cache(
+        tmp_path, cache_root, "Alpha"
+    )
+    monkeypatch.setattr(deteccion, "recent_projects", lambda: [str(project_path)])
+    svc = new_service(datos, cache_root)
+    svc.analyze()
+    if keep:
+        svc.set_keep(
+            [{"kind": "project", "key": str(project_path), "keep": True}]
+        )
+    return svc, cache_root, project_path, cache_file
+
+
+def add_beta_cache(tmp_path, cache_root):
+    """Caché de un medio que ningún proyecto usa todavía."""
+    media = tmp_path / "medios" / "Beta.mp4"
+    cache_file = make_file(
+        str(cache_root / "Media Cache Files" / "Beta.cfa"), 100
+    )
+    make_mcdb(cache_root, "Beta", str(media), [cache_file])
+    return media, cache_file
+
+
+def test_simular_relee_los_proyectos_guardados_tras_analizar(
+    tmp_path, datos, monkeypatch
+):
+    cache_root = make_cache(tmp_path)
+    media, beta_file = add_beta_cache(tmp_path, cache_root)
+    svc, _, project_path, _ = analyzed_with_project(tmp_path, datos, monkeypatch)
+    make_prproj(project_path, [tmp_path / "medios" / "Alpha.mp4", media])
+
+    simulated = svc.simulate()
+    svc.purge(simulated["fingerprint"])
+
+    assert os.path.exists(beta_file)
+
+
+def test_proyecto_guardado_tras_simular_exige_otra_simulacion(
+    tmp_path, datos, monkeypatch
+):
+    cache_root = make_cache(tmp_path)
+    media, beta_file = add_beta_cache(tmp_path, cache_root)
+    svc, _, project_path, _ = analyzed_with_project(tmp_path, datos, monkeypatch)
+    simulated = svc.simulate()
+    make_prproj(project_path, [tmp_path / "medios" / "Alpha.mp4", media])
+
+    with pytest.raises(servicio.SimulationRequired):
+        svc.purge(simulated["fingerprint"])
+
+    assert svc.state()["simulated"] is False
+    assert os.path.exists(beta_file)
+
+
+@pytest.mark.parametrize("simulate_first", [False, True])
+def test_cache_cambiada_exige_otro_analisis(
+    tmp_path, datos, monkeypatch, simulate_first
+):
+    svc, _, _, cache_file = analyzed_with_project(
+        tmp_path, datos, monkeypatch, keep=False
+    )
+    fingerprint = svc.simulate()["fingerprint"] if simulate_first else ""
+    with open(cache_file, "ab") as handle:
+        handle.write(b"nuevo")
+
+    with pytest.raises(servicio.NotAnalyzed):
+        if simulate_first:
+            svc.purge(fingerprint)
+        else:
+            svc.simulate()
+
+    assert os.path.exists(cache_file)
+
+
+def test_guardado_fallido_anula_la_simulacion_y_no_deja_la_marca(
+    tmp_path, datos, monkeypatch
+):
+    svc, _, project_path, cache_file = analyzed_with_project(
+        tmp_path, datos, monkeypatch, keep=False
+    )
+    fingerprint = svc.simulate()["fingerprint"]
+
+    def fail(cfg, path):
+        raise config.ConfigError("disco lleno")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(config, "save_config", fail)
+        with pytest.raises(config.ConfigError):
+            svc.set_keep(
+                [{"kind": "project", "key": str(project_path), "keep": True}]
+            )
+
+    with pytest.raises(servicio.SimulationRequired):
+        svc.purge(fingerprint)
+    assert os.path.exists(cache_file)
+    row = row_of(svc.refresh_projects()["plan"], "project", str(project_path))
+    assert row["keep"] is False
+
+
+def test_anadir_proyecto_o_carpeta_anula_la_simulacion(
+    tmp_path, datos, monkeypatch
+):
+    svc, _, project_path, _ = analyzed_with_project(tmp_path, datos, monkeypatch)
+    svc.simulate()
+    svc.add_project(str(project_path))
+    assert svc.state()["simulated"] is False
+    svc.simulate()
+    svc.add_project_folder(str(project_path.parent))
+    assert svc.state()["simulated"] is False
+
+
+def test_marcar_un_proyecto_no_listado_se_rechaza(tmp_path, datos, monkeypatch):
+    svc, _, _, _ = analyzed_with_project(tmp_path, datos, monkeypatch)
+    with pytest.raises(servicio.ServiceError, match="no está en la lista"):
+        svc.set_keep([{"kind": "project", "key": "X:\\otro.prproj", "keep": True}])
+
+
+def test_fichas_en_otra_carpeta_bloquean_la_purga(tmp_path, datos, monkeypatch):
+    svc, _, _, cache_file = analyzed_with_project(
+        tmp_path, datos, monkeypatch, keep=False
+    )
+    monkeypatch.setattr(deteccion, "split_database", lambda root: "X:\\fichas")
+    simulated = svc.simulate()
+    with pytest.raises(servicio.PurgeBlocked, match="fichas"):
+        svc.purge(simulated["fingerprint"])
+    assert os.path.exists(cache_file)
+
+
+def test_premiere_abierto_durante_las_comprobaciones_bloquea(
+    tmp_path, datos, monkeypatch
+):
+    svc, _, _, cache_file = analyzed_with_project(
+        tmp_path, datos, monkeypatch, keep=False
+    )
+    fingerprint = svc.simulate()["fingerprint"]
+    answers = iter([[], ["Premiere Pro"]])
+    monkeypatch.setattr(deteccion, "running_adobe_apps", lambda: next(answers))
+    with pytest.raises(servicio.PurgeBlocked):
+        svc.purge(fingerprint)
+    assert os.path.exists(cache_file)
+
+
+def test_purga_reservada_por_otro_hilo_no_borra(tmp_path, datos, monkeypatch):
+    svc, cache_root, _, cache_file = analyzed_with_project(
+        tmp_path, datos, monkeypatch, keep=False
+    )
+    fingerprint = svc.simulate()["fingerprint"]
+    reserved, finish = threading.Event(), threading.Event()
+
+    def hold():
+        with bloqueo.exclusive(str(cache_root)):
+            reserved.set()
+            finish.wait()
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    reserved.wait()
+    try:
+        with pytest.raises(Busy):
+            svc.purge(fingerprint)
+    finally:
+        finish.set()
+        holder.join()
+    assert os.path.exists(cache_file)
+
+
+def test_purga_que_falla_a_medias_obliga_a_analizar(tmp_path, datos, monkeypatch):
+    svc, _, _, _ = analyzed_with_project(tmp_path, datos, monkeypatch, keep=False)
+    fingerprint = svc.simulate()["fingerprint"]
+
+    def fail(*args, **kwargs):
+        raise OSError("corte")
+
+    monkeypatch.setattr(servicio.purga, "execute_plan", fail)
+    with pytest.raises(OSError):
+        svc.purge(fingerprint)
+    assert svc.state()["analyzed"] is False
+
+
+def test_mark_made_in_another_instance_is_respected(tmp_path, datos):
+    cache_root = make_cache(tmp_path)
+    media = tmp_path / "medios" / "a.mp4"
+    cache_file = make_file(str(cache_root / "Media Cache Files" / "a.cfa"), 10)
+    make_mcdb(cache_root, "a", str(media), [cache_file])
+    project = make_prproj(tmp_path / "proyectos" / "p.prproj", [media])
+    first, second = new_service(datos, cache_root), servicio.Expurgo(str(datos))
+    for svc in (first, second):
+        svc.add_project(str(project))
+        svc.analyze()
+    old = second.simulate()
+    assert old["delete_files_count"] == 1
+
+    first.set_keep([{"kind": "project", "key": str(project), "keep": True}])
+
+    with pytest.raises(servicio.SimulationRequired, match="Otra ventana"):
+        second.purge(old["fingerprint"])
+    assert second.simulate()["delete_files_count"] == 0
+    second.set_options(unreferenced_min_age_days=5)
+    stored = config.load_config(str(datos / "config.json"))
+    assert stored.keep_projects == [str(project)]
+    assert os.path.exists(cache_file)
+
+
+def test_drive_without_recycle_bin_is_a_blocker(tmp_path, datos, monkeypatch):
+    svc = new_service(datos, make_cache(tmp_path))
+    monkeypatch.setattr(servicio.purga, "recycle_bin_available", lambda root: False)
+    svc.set_options(use_recycle_bin=True)
+    svc.analyze()
+
+    simulated = svc.simulate()
+
+    assert "papelera" in simulated["blockers"][0]
+    with pytest.raises(servicio.PurgeBlocked, match="papelera"):
+        svc.purge(simulated["fingerprint"])
+    assert svc.state()["analyzed"] is True
+
+
+def test_nadie_marca_conservar_mientras_otra_instancia_purga(
+    tmp_path, datos, monkeypatch
+):
+    cache_root = make_cache(tmp_path)
+    project_path, *_ = add_project_cache(tmp_path, cache_root, "Alpha")
+    monkeypatch.setattr(deteccion, "recent_projects", lambda: [str(project_path)])
+    svc = new_service(datos, cache_root)
+    svc.analyze()
+    fingerprint = svc.simulate()["fingerprint"]
+    original = servicio.purga.execute_plan
+    outcome = []
+
+    def mark_from_other_window():
+        other = servicio.Expurgo(str(datos))
+        try:
+            other.set_options(unreferenced_min_age_days=99)
+        except Busy:
+            outcome.append("ocupado")
+        else:
+            outcome.append("cambiado")
+
+    def execute(*args, **kwargs):
+        # Otro hilo: el cerrojo es reentrante dentro del mismo.
+        thread = threading.Thread(target=mark_from_other_window)
+        thread.start()
+        thread.join(20)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(servicio.purga, "execute_plan", execute)
+    svc.purge(fingerprint)
+    assert outcome == ["ocupado"]

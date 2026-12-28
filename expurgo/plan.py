@@ -3,7 +3,7 @@
 import hashlib
 import os
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
 from expurgo.cache import CacheFile, CacheInventory, McdbEntry, ProjectDb, norm
 
@@ -14,9 +14,12 @@ GROUP_MEDIA = "Medios sin proyecto"
 GROUP_SPECIAL = "Especiales"
 STATUS_KEEP = "keep"
 STATUS_PURGE = "purge"
+STATUS_SHARED = "shared"
 STATUS_ALWAYS = "always"
 STATUS_MISSING = "missing"
 STATUS_ERROR = "error"
+MAX_NOTE_NAMES = 3
+NOTE_RETAINED = "La retiene otra caché conservada (carpeta de medios o ficha enlazada)"
 
 
 @dataclass(frozen=True)
@@ -46,6 +49,10 @@ class Row:
     media_count: int
     status: str
     note: str = ""
+    updated: float = 0.0
+    freed_bytes: int = 0
+    map_keep_bytes: int = 0
+    map_purge_bytes: int = 0
 
 
 @dataclass
@@ -59,6 +66,8 @@ class Plan:
     rows: list[Row]
     peak_days: list[tuple[str, int]]
     fingerprint: str
+    blockers: list[str] = field(default_factory=list)
+    mcdb_files: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 def media_prefix(original_path: str) -> str:
@@ -125,6 +134,57 @@ def _active_projects(projects: list[ProjectInfo], sel: Selection) -> list[Projec
     ]
 
 
+def _project_blockers(projects: list[ProjectInfo], sel: Selection) -> list[str]:
+    blockers: list[str] = []
+    listed = {norm(project.path) for project in projects}
+    for project in projects:
+        if norm(project.path) not in sel.keep_projects:
+            continue
+        if not project.exists:
+            blockers.append(
+                f"El proyecto marcado {project.path} no existe en disco. "
+                "Vuelve a conectar el disco o quita la marca para poder purgar."
+            )
+        elif project.error:
+            blockers.append(
+                f"No se pudo leer el proyecto marcado {project.path}: "
+                f"{project.error}. Vuelve a conectar el disco o quita la marca "
+                "para poder purgar."
+            )
+    for key in sorted(sel.keep_projects):
+        if key not in listed:
+            blockers.append(
+                f"El proyecto marcado {key} no está en la lista de proyectos. "
+                "Vuelve a conectar el disco o quita la marca para poder purgar."
+            )
+    return blockers
+
+
+def _unreadable_blockers(inv: CacheInventory, sel: Selection) -> list[str]:
+    """Una ficha ilegible puede ser la de un medio marcado."""
+    if not inv.unreadable_mcdb or not (sel.keep_projects or sel.keep_prefixes):
+        return []
+    return [
+        f"No se puede leer la ficha {path}: puede ser de algo que quieres "
+        "conservar. Bórrala a mano (Premiere la rehace) y analiza otra vez."
+        for path in inv.unreadable_mcdb
+    ]
+
+
+def _unreferenced_guard_reason(inv: CacheInventory) -> str:
+    if inv.unreadable_mcdb:
+        return (
+            "No se purga la caché sin ficha: hay "
+            f"{len(inv.unreadable_mcdb)} ficha(s) ilegible(s)"
+        )
+    if inv.files and not inv.entries:
+        return (
+            "No se purga la caché sin ficha: "
+            "no hay ninguna ficha legible en la caché"
+        )
+    return ""
+
+
 def _conserved_media(active_projects: list[ProjectInfo]) -> set[str]:
     media: set[str] = set()
     for project in active_projects:
@@ -133,15 +193,20 @@ def _conserved_media(active_projects: list[ProjectInfo]) -> set[str]:
 
 
 def _entry_is_conserved(
-    normalized: str,
+    original_path: str,
     media: set[str],
     prefixes: list[str],
 ) -> bool:
-    if not normalized:
-        return False
+    normalized = norm(original_path) if original_path else ""
     if normalized in media:
         return True
-    return any(normalized.startswith(prefix) for prefix in prefixes)
+    # La clave de la fila cubre lo que no tiene ruta o unidad; la ruta completa,
+    # las carpetas marcadas más hondas que la fila.
+    row_key = _with_trailing_sep(media_prefix(original_path))
+    return any(
+        normalized.startswith(prefix) or row_key.startswith(prefix)
+        for prefix in prefixes
+    )
 
 
 def _conserved_indices(
@@ -150,13 +215,12 @@ def _conserved_indices(
     orphan_indices: set[int],
     media: set[str],
     prefixes: list[str],
-    original_norms: list[str],
 ) -> set[int]:
     conserved = {
         index
         for index in range(len(entries))
         if index not in orphan_indices
-        and _entry_is_conserved(original_norms[index], media, prefixes)
+        and _entry_is_conserved(entries[index].original_path, media, prefixes)
     }
     file_to_entries: dict[str, list[int]] = {}
     for index, items in enumerate(live_items):
@@ -203,42 +267,55 @@ def _project_rows(
     size_by_path: dict[str, int],
     by_original: dict[str, list[int]],
     dbs_by_name: dict[str, list[ProjectDb]],
-) -> list[Row]:
-    rows: list[Row] = []
+) -> list[tuple[Row, set[str]]]:
+    entries: list[tuple[Row, set[str]]] = []
     for project in projects:
         is_kept = norm(project.path) in sel.keep_projects
         file_paths: set[str] = set()
         originals: set[str] = set()
+        updated = 0.0
         for media_path in project.media:
             for index in by_original.get(media_path, ()):
                 entry = inv.entries[index]
                 originals.add(entry.original_path)
                 for item in live_items[index]:
-                    file_paths.add(inv.files[item].path)
+                    cache_file = inv.files[item]
+                    file_paths.add(cache_file.path)
+                    updated = max(updated, cache_file.mtime)
         total = sum(size_by_path[path] for path in file_paths)
         name = os.path.splitext(os.path.basename(project.path))[0]
-        total += sum(db.size for db in dbs_by_name.get(name.lower(), ()))
+        for db in dbs_by_name.get(name.lower(), ()):
+            total += db.size
+            updated = max(updated, db.mtime)
+            # La base cuenta como una unidad: su primera ruta la representa.
+            file_paths.add(db.paths[0])
         if not project.exists:
             status, note = STATUS_MISSING, "Proyecto no encontrado en disco"
         elif project.error:
             status, note = STATUS_ERROR, project.error
         else:
             status, note = (STATUS_KEEP if is_kept else STATUS_PURGE), ""
-        rows.append(
-            Row(
-                kind="project",
-                key=project.path,
-                label=name,
-                group=os.path.basename(os.path.dirname(project.path)),
-                keep=is_kept,
-                bytes=total,
-                media_count=len(originals),
-                status=status,
-                note=note,
+        entries.append(
+            (
+                Row(
+                    kind="project",
+                    key=project.path,
+                    label=name,
+                    group=os.path.basename(os.path.dirname(project.path)),
+                    keep=is_kept,
+                    bytes=total,
+                    media_count=len(originals),
+                    status=status,
+                    note=note,
+                    updated=updated,
+                ),
+                file_paths,
             )
         )
-    rows.sort(key=lambda row: (row.group.lower(), row.label.lower()))
-    return rows
+    entries.sort(
+        key=lambda pair: (pair[0].group.lower(), pair[0].label.lower())
+    )
+    return entries
 
 
 def _media_folder_rows(
@@ -249,7 +326,7 @@ def _media_folder_rows(
     kept_prefixes: list[str],
     size_by_path: dict[str, int],
     original_norms: list[str],
-) -> list[Row]:
+) -> list[tuple[Row, set[str]]]:
     all_media: set[str] = set()
     for project in projects:
         all_media.update(project.media)
@@ -266,33 +343,42 @@ def _media_folder_rows(
         group = groups.setdefault(prefix.lower(), {"prefix": prefix, "indices": []})
         group["indices"].append(index)
 
-    rows: list[Row] = []
+    entries: list[tuple[Row, set[str]]] = []
     for group in groups.values():
         prefix = group["prefix"]
         file_paths: set[str] = set()
         originals: set[str] = set()
+        updated = 0.0
         for index in group["indices"]:
             entry = inv.entries[index]
             originals.add(entry.original_path)
             for item in live_items[index]:
-                file_paths.add(inv.files[item].path)
+                cache_file = inv.files[item]
+                file_paths.add(cache_file.path)
+                updated = max(updated, cache_file.mtime)
         total = sum(size_by_path[path] for path in file_paths)
         normalized = _with_trailing_sep(prefix)
         is_kept = any(normalized.startswith(item) for item in kept_prefixes)
-        rows.append(
-            Row(
-                kind="media_folder",
-                key=prefix,
-                label=prefix,
-                group=GROUP_MEDIA,
-                keep=is_kept,
-                bytes=total,
-                media_count=len(originals),
-                status=STATUS_KEEP if is_kept else STATUS_PURGE,
+        entries.append(
+            (
+                Row(
+                    kind="media_folder",
+                    key=prefix,
+                    label=prefix,
+                    group=GROUP_MEDIA,
+                    keep=is_kept,
+                    bytes=total,
+                    media_count=len(originals),
+                    status=STATUS_KEEP if is_kept else STATUS_PURGE,
+                    updated=updated,
+                ),
+                file_paths,
             )
         )
-    rows.sort(key=lambda row: (-row.bytes, row.label.lower()))
-    return rows
+    entries.sort(
+        key=lambda pair: (-pair[0].bytes, pair[0].label.lower())
+    )
+    return entries
 
 
 def _entry_delete_sets(
@@ -310,7 +396,9 @@ def _entry_delete_sets(
             continue
         for item in live_items[index]:
             delete_files.add(inv.files[item].path)
-        delete_mcdb.add(entry.mcdb_path)
+        # Puede describir ficheros que ahora no se ven: la ficha se queda.
+        if not entry.missing_folder and not entry.external_file:
+            delete_mcdb.add(entry.mcdb_path)
     return delete_files, delete_mcdb
 
 
@@ -386,6 +474,7 @@ def _special_rows(
     sel: Selection,
     unreferenced_purged: list[CacheFile],
     unreferenced_kept: int,
+    unreferenced_guard: str,
 ) -> list[Row]:
     listed_names = {_project_stem(project.path) for project in projects}
     unlisted_dbs = [
@@ -401,6 +490,10 @@ def _special_rows(
             bytes=sum(inv.entries[index].mcdb_size for index in orphan_indices),
             media_count=len(orphan_indices),
             status=STATUS_ALWAYS,
+            updated=max(
+                (inv.entries[index].mcdb_mtime for index in orphan_indices),
+                default=0.0,
+            ),
         ),
         Row(
             kind="unreferenced",
@@ -412,8 +505,16 @@ def _special_rows(
             media_count=len(unreferenced_purged),
             status=STATUS_PURGE,
             note=(
-                f"{unreferenced_kept} de menos de "
-                f"{sel.unreferenced_min_age_days} días se conservan"
+                unreferenced_guard
+                if unreferenced_guard
+                else (
+                    f"{unreferenced_kept} de menos de "
+                    f"{sel.unreferenced_min_age_days} días se conservan"
+                )
+            ),
+            updated=max(
+                (cache_file.mtime for cache_file in unreferenced_purged),
+                default=0.0,
             ),
         ),
         Row(
@@ -425,15 +526,83 @@ def _special_rows(
             bytes=sum(db.size for db in unlisted_dbs),
             media_count=len(unlisted_dbs),
             status=STATUS_PURGE,
+            updated=max((db.mtime for db in unlisted_dbs), default=0.0),
         ),
     ]
+
+
+def _shared_row_name(row: Row) -> str:
+    if row.kind == "project":
+        return f"{row.label} ({row.group})"
+    return row.label
+
+
+def _shared_note(common_keep_rows: list[Row]) -> str:
+    if not common_keep_rows:
+        return NOTE_RETAINED
+    names = [_shared_row_name(row) for row in common_keep_rows]
+    note = f"La usan también: {', '.join(names[:MAX_NOTE_NAMES])}"
+    hidden = len(names) - MAX_NOTE_NAMES
+    return f"{note} y {hidden} más" if hidden > 0 else note
+
+
+def _set_freed_bytes(
+    pairs: list[tuple[Row, set[str]]], delete_files: set[str], sizes: dict[str, int]
+) -> None:
+    for row, files in pairs:
+        row.freed_bytes = sum(sizes[path] for path in files if path in delete_files)
+        if row.status == STATUS_PURGE and row.bytes > 0 and row.freed_bytes == 0:
+            row.status = STATUS_SHARED
+
+
+def _set_map_bytes(
+    pairs: list[tuple[Row, set[str]]], delete_files: set[str], sizes: dict[str, int]
+) -> None:
+    """Asigna cada fichero a una sola fila; las conservadas eligen primero."""
+    assigned: set[str] = set()
+    for row, files in sorted(pairs, key=lambda pair: pair[0].status != STATUS_KEEP):
+        for path in files - assigned:
+            if path in delete_files:
+                row.map_purge_bytes += sizes[path]
+            else:
+                row.map_keep_bytes += sizes[path]
+        assigned |= files
+
+
+def _set_shared_notes(pairs: list[tuple[Row, set[str]]]) -> None:
+    kept = [(row, files) for row, files in pairs if row.status == STATUS_KEEP]
+    for row, files in pairs:
+        if row.status == STATUS_SHARED or (
+            row.status == STATUS_PURGE and row.freed_bytes < row.bytes
+        ):
+            row.note = _shared_note(
+                [other for other, theirs in kept if not files.isdisjoint(theirs)]
+            )
+
+
+def _apply_shared_cache(
+    pairs: list[tuple[Row, set[str]]],
+    special_rows: list[Row],
+    delete_files: set[str],
+    sizes: dict[str, int],
+) -> None:
+    """Completa en las filas lo que se libera de verdad y con quién se comparte."""
+    for row in special_rows:
+        row.freed_bytes = row.map_purge_bytes = row.bytes
+    _set_freed_bytes(pairs, delete_files, sizes)
+    _set_map_bytes(pairs, delete_files, sizes)
+    _set_shared_notes(pairs)
 
 
 def build_plan(inv: CacheInventory, projects: list[ProjectInfo], sel: Selection) -> Plan:
     """Decide qué se conserva y qué se purga sin tocar el disco."""
     live_items = [_live_items(entry, inv.files) for entry in inv.entries]
     orphan_indices = {
-        index for index, items in enumerate(live_items) if not items
+        index
+        for index, items in enumerate(live_items)
+        if not items
+        and not inv.entries[index].missing_folder
+        and not inv.entries[index].external_file
     }
     original_norms = _original_norms(inv.entries)
     prefixes = _kept_prefixes(sel)
@@ -444,17 +613,26 @@ def build_plan(inv: CacheInventory, projects: list[ProjectInfo], sel: Selection)
         orphan_indices,
         _conserved_media(active_projects),
         prefixes,
-        original_norms,
     )
     delete_files, delete_mcdb = _entry_delete_sets(
         inv, live_items, orphan_indices, conserved
     )
-    unreferenced_purged, unreferenced_kept = _apply_unreferenced(
-        inv, live_items, sel, delete_files
-    )
+    unreferenced_guard = _unreferenced_guard_reason(inv)
+    if unreferenced_guard:
+        unreferenced_purged, unreferenced_kept = [], 0
+    else:
+        unreferenced_purged, unreferenced_kept = _apply_unreferenced(
+            inv, live_items, sel, delete_files
+        )
     purged_dbs = _apply_project_dbs(inv, active_projects, delete_files)
     delete_file_list = sorted(delete_files)
     delete_mcdb_list = sorted(delete_mcdb)
+    mcdb_files = {
+        entry.mcdb_path: tuple(
+            inv.files[item].path for item in live_items[index]
+        )
+        for index, entry in enumerate(inv.entries)
+    }
     size_by_path = {
         cache_file.path: cache_file.size for cache_file in inv.files.values()
     }
@@ -488,7 +666,12 @@ def build_plan(inv: CacheInventory, projects: list[ProjectInfo], sel: Selection)
         sel,
         unreferenced_purged,
         unreferenced_kept,
+        unreferenced_guard,
     )
+    pairs = project_rows + media_rows
+    sizes_by_token = dict(size_by_path)
+    sizes_by_token.update((db.paths[0], db.size) for db in inv.project_dbs)
+    _apply_shared_cache(pairs, special_rows, delete_files, sizes_by_token)
     return Plan(
         delete_files=delete_file_list,
         delete_mcdb=delete_mcdb_list,
@@ -496,9 +679,11 @@ def build_plan(inv: CacheInventory, projects: list[ProjectInfo], sel: Selection)
         purge_bytes=purge_bytes,
         orphan_mcdb=len(orphan_indices),
         total_bytes=total_bytes,
-        rows=project_rows + media_rows + special_rows,
+        rows=[row for row, _ in pairs] + special_rows,
         peak_days=_peak_days(inv),
         fingerprint=_fingerprint(delete_file_list, delete_mcdb_list),
+        blockers=_project_blockers(projects, sel) + _unreadable_blockers(inv, sel),
+        mcdb_files=mcdb_files,
     )
 
 
@@ -514,4 +699,5 @@ def plan_to_dict(plan: Plan) -> dict:
         "fingerprint": plan.fingerprint,
         "peak_days": [[day, total] for day, total in plan.peak_days],
         "rows": [asdict(row) for row in plan.rows],
+        "blockers": plan.blockers,
     }
