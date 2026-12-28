@@ -1,13 +1,13 @@
 <h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/wordmark-dark.svg">
-    <img alt="Expurgo" src="docs/assets/wordmark.svg" width="537">
+    <img alt="Expurgo" src="docs/assets/wordmark.svg" width="585">
   </picture>
 </h1>
 
 <p align="center"><strong><!-- SINOPSIS_PROGRAMA -->Limpieza selectiva de la caché de medios de Adobe Premiere Pro<!-- /SINOPSIS_PROGRAMA --></strong></p>
 
-<p align="center"><!-- DESARROLLO_PROGRAMA -->Analiza la caché y muestra qué parte corresponde a cada proyecto<br>o carpeta&nbsp;de&nbsp;medios. Conserva lo que se marque y purga el resto,<br>siempre con una&nbsp;simulación&nbsp;previa. Guarda copias de la caché<br>en un momento dado, a las que se puede volver por entero o&nbsp;en&nbsp;parte.<!-- /DESARROLLO_PROGRAMA --></p>
+<p align="center"><!-- DESARROLLO_PROGRAMA -->Analiza la caché y muestra qué parte corresponde a cada proyecto o carpeta&nbsp;de&nbsp;medios<br><br>Conserva lo que se marque y purga el resto, siempre con una&nbsp;simulación&nbsp;previa<br><br>Guarda copias de la caché en un&nbsp;momento&nbsp;dado,<br>a las que se puede volver por entero o&nbsp;en&nbsp;parte<!-- /DESARROLLO_PROGRAMA --></p>
 
 Expurgo es una aplicación de escritorio para Windows que limpia de forma selectiva la caché de medios de Adobe Premiere Pro.
 

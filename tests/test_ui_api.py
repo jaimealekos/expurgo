@@ -2075,7 +2075,9 @@ def test_textos_de_acerca_de_iguales_en_codigo_y_readme():
     about = Api.about(None)
     for mark, text in (("SINOPSIS_PROGRAMA", about["synopsis"]), ("DESARROLLO_PROGRAMA", about["description"])):
         found = re.search(rf"<!-- {mark} -->(.*?)<!-- /{mark} -->", readme, re.S)[1]
-        assert re.sub(r"<br>|&nbsp;", " ", found) == text
+        if mark == "DESARROLLO_PROGRAMA":  # En el README, cada frase es un bloque sin punto final.
+            found = re.sub(r"<br/?><br/?>", ". ", found) + "."
+        assert re.sub(r"<br/?>|&nbsp;", " ", found) == text
 
 
 def test_acerca_de_se_abre_desde_la_marca_y_bloquea_los_atajos(demo_env):
