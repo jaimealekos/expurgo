@@ -1,7 +1,7 @@
 <h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/wordmark-dark.svg">
-    <img alt="Expurgo" src="docs/assets/wordmark.svg" width="585">
+    <img alt="Expurgo" src="docs/assets/wordmark.svg" width="633">
   </picture>
 </h1>
 
